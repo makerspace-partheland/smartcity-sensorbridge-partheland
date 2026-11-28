@@ -1,0 +1,111 @@
+name: Dependabot-Patch automatisch übernehmen
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  merge-dependabot:
+    name: Dependabot-Patch übernehmen
+    if: >-
+      github.repository == 'makerspace-partheland/smartcity-sensorbridge-partheland' &&
+      github.event_name == 'pull_request' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: sensorbridge-dependabot-merge-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      # Der Schreibzugriff dient nur dem Merge und dem Start der Main-CI.
+      - name: Verifizierte Dependabot-Metadaten abrufen
+        id: dependabot
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Geprüften Patch übernehmen und Main-CI starten
+        if: >-
+          steps.dependabot.outputs.update-type == 'version-update:semver-patch' &&
+          steps.dependabot.outputs.dependency-names != '' &&
+          !contains(steps.dependabot.outputs.dependency-names, 'homeassistant') &&
+          !contains(steps.dependabot.outputs.dependency-names, 'paho-mqtt') &&
+          !contains(steps.dependabot.outputs.dependency-names, 'aiohttp')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          pr_endpoint="repos/$GH_REPO/pulls/$PR_NUMBER"
+          pull=$(gh api "$pr_endpoint")
+          jq -e --arg repo "$GH_REPO" --arg head "$HEAD_SHA" '
+            .user.login == "dependabot[bot]" and .head.repo.full_name == $repo and
+            .head.sha == $head and .base.ref == "main" and .draft == false
+          ' <<< "$pull" >/dev/null
+
+          if [[ $(jq -er .state <<< "$pull") == open ]]; then
+            # Die Prüfungen laufen parallel. Der Pflichtcheck muss ausdrücklich bestanden sein.
+            while true; do
+              check_exit=0
+              checks=$(gh pr checks "$PR_NUMBER" --required --json name,bucket 2>&1) || check_exit=$?
+              case "$check_exit" in
+                0|8) ;;
+                *)
+                  case "$checks" in
+                    'no checks reported on the '*|'no required checks reported on the '*)
+                      checks='[]'
+                      ;;
+                    *)
+                      printf '%s\n' "$checks" >&2
+                      exit "$check_exit"
+                      ;;
+                  esac
+                  ;;
+              esac
+              if jq -e 'any(.[]; .name == "ha-compatibility-test" and .bucket == "pass") and
+                all(.[]; .bucket == "pass" or .bucket == "skipping")' <<< "$checks" >/dev/null; then
+                break
+              fi
+              if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel" or
+                (.name == "ha-compatibility-test" and .bucket == "skipping"))' <<< "$checks" >/dev/null; then
+                echo "Der PR hat die Pflichtprüfungen nicht bestanden."
+                exit 0
+              fi
+              if [[ $(gh api "$pr_endpoint" --jq '.state + " " + .head.sha') != "open $HEAD_SHA" ]]; then
+                echo "Der PR ist geschlossen oder hat einen neueren Quellstand."
+                exit 0
+              fi
+              sleep 15
+            done
+            current_base=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+            if [[ "$current_base" != "$BASE_SHA" ]]; then
+              echo "main hat sich seit dem Pflichtcheck geändert. Der PR benötigt einen aktuellen Prüflauf."
+              exit 0
+            fi
+            gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
+            pull=$(gh api "$pr_endpoint")
+          fi
+
+          merge_sha=$(jq -er '
+            select(.merged and .merged_by.login == "github-actions[bot]") | .merge_commit_sha
+          ' <<< "$pull")
+          [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]]
+          active_runs=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=workflow_dispatch | jq --arg title "Dependabot-Prüfung $merge_sha" \
+            '[.workflow_runs[] | select(.display_title == $title and .actor.login == "github-actions[bot]" and
+              (.status != "completed" or .conclusion == "success"))] | length')
+          if [[ "$active_runs" == 0 ]]; then
+            gh workflow run ci.yml --ref main -f "dependabot-pr=$PR_NUMBER" -f "merge-sha=$merge_sha"
+          fi

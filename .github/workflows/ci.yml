@@ -1,5 +1,7 @@
 name: CI
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Wochenprüfung {0}', inputs.merge-sha) || '' }}
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' &&
+    format('{0} {1}', inputs.dependabot-pr && 'Dependabot-Prüfung' || 'Wochenprüfung', inputs.merge-sha) || '' }}
 
 on:
   push:
@@ -9,7 +11,11 @@ on:
       weekly-pr:
         description: Zusammengeführter Wochen-PR
         type: number
-        required: true
+        required: false
+      dependabot-pr:
+        description: Zusammengeführter Dependabot-PR
+        type: number
+        required: false
       merge-sha:
         description: Bestätigter Merge-Commit
         type: string
@@ -33,19 +39,30 @@ jobs:
       packages: ${{ steps.dependencies.outputs.packages }}
       release-version: ${{ steps.release-version.outputs.version }}
     steps:
-      - name: Zusammengeführten Wochen-PR verifizieren
+      - name: Zusammengeführten Update-PR verifizieren
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.weekly-pr }}
+          WEEKLY_PR: ${{ inputs.weekly-pr }}
+          DEPENDABOT_PR: ${{ inputs.dependabot-pr }}
           CANDIDATE_SHA: ${{ inputs.merge-sha }}
         run: |
           set -euo pipefail
-          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -e \
-            --arg sha "$CANDIDATE_SHA" --arg repo "$GITHUB_REPOSITORY" \
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$DEPENDABOT_PR" =~ ^[1-9][0-9]*$ && "${WEEKLY_PR:-0}" == 0 ]]; then
+            pr_number="$DEPENDABOT_PR"
+            author='dependabot[bot]'
+          elif [[ "$WEEKLY_PR" =~ ^[1-9][0-9]*$ && "${DEPENDABOT_PR:-0}" == 0 ]]; then
+            pr_number="$WEEKLY_PR"
+            author='msplSAM'
+          else
+            echo "Genau eine gültige Update-PR-Nummer ist erforderlich."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" | jq -e \
+            --arg sha "$CANDIDATE_SHA" --arg repo "$GITHUB_REPOSITORY" --arg author "$author" \
             '.merged and .merge_commit_sha == $sha and .merged_by.login == "github-actions[bot]" and
-             .user.login == "msplSAM" and .head.ref == "chore/weekly-deps-update" and
+             .user.login == $author and ($author != "msplSAM" or .head.ref == "chore/weekly-deps-update") and
              .head.repo.full_name == $repo and .base.ref == "main"' >/dev/null
           status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$CANDIDATE_SHA...$GITHUB_SHA" --jq '.status')
           [[ "$status" == ahead || "$status" == identical ]]
