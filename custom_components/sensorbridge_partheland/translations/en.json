@@ -1,6 +1,5 @@
 {
   "config": {
-    "title": "SmartCity SensorBridge Partheland",
     "step": {
       "user": {
         "title": "Select measurement sources",
@@ -64,20 +63,6 @@
       "already_configured": "Integration is already configured",
       "no_devices_available": "No measurement sources available",
       "single_instance_allowed": "Only one instance of the integration is allowed. Use 'Configure' to add more measurement sources."
-    },
-    "ui_text": {
-      "sensor": "Sensor",
-      "sensors": "Sensors",
-      "sensor_count": "Sensors"
-    },
-    "error_messages": {
-      "mqtt_connection": "Connection to MQTT server failed",
-      "config_validation": "Configuration file is invalid",
-      "message_parsing": "Error processing sensor data",
-      "entity_creation": "Error creating sensors",
-      "sensor_bridge": "An error occurred",
-      "unknown_error": "An unexpected error occurred",
-      "error_handling": "Error in error handling"
     }
   },
   "options": {
@@ -183,55 +168,55 @@
       }
     },
     "sensor": {
-      "Beleuchtungsstaerke": {
+      "legacy_beleuchtungsstaerke": {
         "name": "Illuminance"
       },
-      "Lautstaerke": {
+      "legacy_lautstaerke": {
         "name": "Sound Level"
       },
-      "Lautstaerke_Max": {
+      "legacy_lautstaerke_max": {
         "name": "Sound Level Max"
       },
-      "UV-Intensitaet": {
+      "legacy_uv_intensitaet": {
         "name": "UV Intensity"
       },
-      "GehaeuseTemp": {
+      "legacy_gehaeusetemp": {
         "name": "Case Temperature"
       },
-      "PM10_Max": {
+      "legacy_pm10_max": {
         "name": "PM 10 Max"
       },
-      "PM25_Max": {
+      "legacy_pm25_max": {
         "name": "PM 2.5 Max"
       },
-      "PM10": {
+      "legacy_pm10": {
         "name": "PM 10"
       },
-      "PM2.5": {
+      "legacy_pm2_5": {
         "name": "PM 2.5"
       },
-      "PM25": {
+      "legacy_pm25": {
         "name": "PM 2.5"
       },
-      "Temperatur": {
+      "legacy_temperatur": {
         "name": "Temperature"
       },
-      "LuftTemp": {
+      "legacy_lufttemp": {
         "name": "Air Temperature"
       },
-      "WasserTemp": {
+      "legacy_wassertemp": {
         "name": "Water Temperature"
       },
-      "TempC_SHT": {
+      "legacy_tempc_sht": {
         "name": "Temperature"
       },
-      "TempC_DS": {
+      "legacy_tempc_ds": {
         "name": "Temperature"
       },
-      "WasserTemp_1": {
+      "legacy_wassertemp_1": {
         "name": "Water Temperature 1"
       },
-      "WasserTemp_2": {
+      "legacy_wassertemp_2": {
         "name": "Water Temperature 2"
       },
       "water_level": {
@@ -240,16 +225,16 @@
       "water_temp": {
         "name": "Water Temperature"
       },
-      "TempC1": {
+      "legacy_tempc1": {
         "name": "Temperature 1"
       },
-      "TempC2": {
+      "legacy_tempc2": {
         "name": "Temperature 2"
       },
-      "Luftfeuchte": {
+      "legacy_luftfeuchte": {
         "name": "Humidity"
       },
-      "Luftdruck": {
+      "legacy_luftdruck": {
         "name": "Air Pressure"
       },
       "temperature_case": {
@@ -511,21 +496,29 @@
       "geobox_measurement_time": {
         "name": "Last measurement"
       }
-    },
-    "device_categories": {
-      "senseBox": "senseBox:home",
-      "Temperature": "Temperature Sensor",
-      "WaterLevel": "Water Sensor",
-      "Moisture": "Soil and Leaf Sensor",
-      "MedianEntities": "senseBox:home Median",
-      "Unknown": "Unknown Device"
     }
   },
-  "state": {
-    "connected": "Connected",
-    "disconnected": "Disconnected",
-    "connecting": "Connecting...",
-    "error": "Error",
-    "unavailable": "Unavailable"
+  "common": {
+    "device_category_sensebox": "senseBox:home",
+    "device_category_temperature": "Temperature Sensor",
+    "device_category_waterlevel": "Water Sensor",
+    "device_category_moisture": "Soil and Leaf Sensor",
+    "device_category_medianentities": "senseBox:home Median",
+    "device_category_unknown": "Unknown Device",
+    "ui_sensor": "Sensor",
+    "ui_sensors": "Sensors",
+    "ui_sensor_count": "Sensors",
+    "error_mqtt_connection": "Connection to MQTT server failed",
+    "error_config_validation": "Configuration file is invalid",
+    "error_message_parsing": "Error processing sensor data",
+    "error_entity_creation": "Error creating sensors",
+    "error_sensor_bridge": "An error occurred",
+    "error_unknown_error": "An unexpected error occurred",
+    "error_error_handling": "Error in error handling",
+    "state_connected": "Connected",
+    "state_disconnected": "Disconnected",
+    "state_connecting": "Connecting...",
+    "state_error": "Error",
+    "state_unavailable": "Unavailable"
   }
 }
