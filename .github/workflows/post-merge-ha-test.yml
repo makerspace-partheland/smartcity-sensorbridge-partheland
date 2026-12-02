@@ -147,9 +147,10 @@ jobs:
           TESTED_HA: ${{ steps.test-stack.outputs.homeassistant_version }}
         run: |
           set -euo pipefail
-          python -m pip install --only-binary=:all: --require-hashes -r .github/requirements-ci.txt
+          python -m venv "$RUNNER_TEMP/sensorbridge-uv"
+          "$RUNNER_TEMP/sensorbridge-uv/bin/python" -m pip install --only-binary=:all: --require-hashes -r .github/requirements-ci.txt
           cutoff=$(date -u -d '168 hours ago' +%Y-%m-%dT%H:%M:%SZ)
-          uv pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
+          "$RUNNER_TEMP/sensorbridge-uv/bin/uv" pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
             --exclude-newer "$cutoff" -r requirements_test.txt "pytest-homeassistant==$TESTED_HA"
 
       - name: Laufzeitabhängigkeiten der Integration installieren
@@ -166,7 +167,8 @@ jobs:
             then .[] else error("Ungültige Laufzeitabhängigkeiten im Manifest") end' "$manifest" > "$requirements_file"
           mapfile -t runtime_requirements < "$requirements_file"
           cutoff=$(date -u -d '168 hours ago' +%Y-%m-%dT%H:%M:%SZ)
-          uv pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
+          "$RUNNER_TEMP/sensorbridge-uv/bin/uv" --version
+          "$RUNNER_TEMP/sensorbridge-uv/bin/uv" pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
             --exclude-newer "$cutoff" -c "$constraints" -r requirements_test.txt \
             "pytest-homeassistant==$TESTED_HA" -- "${runtime_requirements[@]}"
 
