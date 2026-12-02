@@ -12,6 +12,8 @@ Target files:
 - requirements.txt
 - requirements_test.txt
 - custom_components/sensorbridge_partheland/manifest.json
+- README.md
+- hacs.json
 
 Outputs:
 - Modifies files in-place if updates are available.
@@ -54,6 +56,7 @@ HOME_ASSISTANT_TEST_PACKAGES = ("homeassistant", PYTEST_HA_PACKAGE)
 PYTEST_HA_DEPENDENT_PACKAGES: set[str] = set()
 
 README_PATH = Path("README.md")
+HACS_PATH = Path("hacs.json")
 README_VERSION_PATTERN = re.compile(
     r"(Home Assistant\s+)([0-9]+(?:\.[0-9]+)*)(\s+oder neuer)"
 )
@@ -426,6 +429,38 @@ def update_readme(
         )
 
 
+def update_marketplace_minimum(version: str, changes: List[str]) -> None:
+    """Synchronize the Marketplace minimum after a successful HA test run."""
+    if not HACS_PATH.exists():
+        return
+    metadata = json.loads(HACS_PATH.read_text(encoding="utf-8"))
+    if metadata.get("homeassistant") != version:
+        metadata["homeassistant"] = version
+        HACS_PATH.write_text(
+            json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        changes.append(f"hacs.json: Home-Assistant-Mindestversion auf {version} aktualisiert")
+
+
+def marketplace_release_minimum() -> str:
+    """Accept the latest stable Home Assistant release or its predecessor."""
+    version = json.loads(HACS_PATH.read_text(encoding="utf-8")).get("homeassistant")
+    recent = sorted(
+        (
+            release for release in eligible_package_versions("homeassistant")
+            if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release)
+        ),
+        key=numeric_tuple,
+        reverse=True,
+    )[:2]
+    if version not in recent:
+        raise SystemExit(
+            "Die Marketplace-Mindestversion muss eine der beiden neuesten "
+            "stabilen Home-Assistant-Versionen sein."
+        )
+    return version
+
+
 def process_manifest(path: str, changes: List[str], test_requirements: Dict[str, str]) -> None:
     if not os.path.exists(path):
         return
@@ -507,6 +542,8 @@ def main(tested_homeassistant_version: Optional[str] = None) -> int:
         ha_version = extract_homeassistant_version('requirements.txt')
     if ha_version:
         update_readme(ha_version, changes, python_versions[ha_version], tested_homeassistant_version)
+        if ha_version == tested_homeassistant_version:
+            update_marketplace_minimum(ha_version, changes)
 
     if changes:
         print("Dependency updates applied:")
@@ -525,9 +562,13 @@ if __name__ == "__main__":
         help="Home Assistant version confirmed by a successful compatibility run.",
     )
     parser.add_argument("--test-stack", action="store_true", help="Print GitHub Actions test outputs.")
+    parser.add_argument("--marketplace-release", action="store_true", help="Test the Marketplace minimum for a release.")
     args = parser.parse_args()
+    if args.marketplace_release and not args.test_stack:
+        parser.error("--marketplace-release erfordert --test-stack")
     if args.test_stack:
-        version, _ = fetch_test_stack()
+        minimum = marketplace_release_minimum() if args.marketplace_release else None
+        version, _ = fetch_test_stack(minimum)
         print(f"homeassistant_version={version}")
         print(f"python_version=~{minimum_python_version(version)}")
     else:

@@ -22,10 +22,16 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.candidate-sha || github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Repository für den Marketplace validieren
         uses: hacs/action@main
+        env:
+          REPOSITORY_REF: ${{ inputs.candidate-sha || github.event.pull_request.head.sha || github.sha }}
         with:
           category: integration
-          ignore: brands images
+          comment: false
+
+      - name: Integration mit Hassfest validieren
+        uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
 

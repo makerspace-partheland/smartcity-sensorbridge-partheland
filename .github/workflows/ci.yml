@@ -192,7 +192,7 @@ jobs:
   release-hacs:
     name: Marketplace-Validierung für den Release-Kandidaten
     needs: test
-    if: needs.test.outputs.release-version != ''
+    if: github.event_name == 'push' || needs.test.outputs.release-version != ''
     uses: ./.github/workflows/hacs-validate.yml
     with:
       candidate-sha: ${{ inputs.merge-sha || github.sha }}

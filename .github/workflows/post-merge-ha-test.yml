@@ -126,7 +126,14 @@ jobs:
       - name: Offiziellen Home-Assistant-Teststand ermitteln
         if: steps.previous.outputs.passed != 'true'
         id: test-stack
-        run: python3 .github/scripts/update_requirements.py --test-stack >> "$GITHUB_OUTPUT"
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate-sha }}
+        run: |
+          args=(--test-stack)
+          if [[ -n "$CANDIDATE_SHA" ]]; then
+            args+=(--marketplace-release)
+          fi
+          python3 .github/scripts/update_requirements.py "${args[@]}" >> "$GITHUB_OUTPUT"
 
       - name: Python einrichten
         if: steps.previous.outputs.passed != 'true'
