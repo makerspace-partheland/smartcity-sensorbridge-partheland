@@ -87,6 +87,8 @@ Bei manueller Installation muss die aktuelle Version heruntergeladen und über d
 
 MIT License - du kannst die Integration frei nutzen und anpassen.
 
+Der Umriss im Integrationsicon zeigt die zusammengefassten Gemeindegrenzen der sieben Partheland-Kommunen. Grundlage sind bearbeitete [Verwaltungsgebiete VG250](https://gdz.bkg.bund.de/index.php/default/wfs-verwaltungsgebiete-1-250-000-stand-01-01-wfs-vg250.html). © [BKG](https://www.bkg.bund.de) 2026, [dl-de/by-2-0](https://www.govdata.de/dl-de/by-2-0), [Datenquellen](https://sgx.geodatenzentrum.de/web_public/gdz/datenquellen/datenquellen_vg_nuts.pdf).
+
 ---
 
 Die Integration ist Teil des SmartCity-Projekts Partheland. Weitere Informationen stehen auf [makerspace-partheland.de](https://makerspace-partheland.de).
