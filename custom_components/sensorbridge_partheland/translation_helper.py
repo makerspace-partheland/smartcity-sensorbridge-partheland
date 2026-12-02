@@ -6,6 +6,7 @@ HA 2025 Compliant - Native Übersetzungsfunktionen
 from __future__ import annotations
 
 import logging
+import re
 from typing import Dict, Optional, Any
 
 from homeassistant.core import HomeAssistant
@@ -14,6 +15,15 @@ from homeassistant.helpers.translation import async_get_translations
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+_TRANSLATION_KEY = re.compile(r"[a-z0-9](?:[a-z0-9_]*[a-z0-9])?")
+
+
+def sensor_translation_key(sensor_name: str) -> str:
+    """Map old sensor fields to valid Home Assistant translation keys."""
+    if _TRANSLATION_KEY.fullmatch(sensor_name):
+        return sensor_name
+    legacy_name = re.sub(r"[^a-z0-9_]+", "_", sensor_name.lower()).strip("_")
+    return f"legacy_{legacy_name or 'sensor'}"
 
 
 class TranslationHelper:
@@ -55,81 +65,51 @@ class TranslationHelper:
             _LOGGER.warning("Fehler beim Laden der Sensor-Namen-Übersetzungen: %s", e)
             return {}
     
+    async def _get_common_text(self, section: str) -> Dict[str, str]:
+        """Read a group of shared strings from Home Assistant's translation cache."""
+        try:
+            translations = await async_get_translations(
+                self.hass, self.hass.config.language, "common", [DOMAIN]
+            )
+        except Exception as err:
+            _LOGGER.warning("Die Übersetzungen konnten nicht geladen werden: %s", err)
+            return {}
+
+        prefix = f"component.{DOMAIN}.common.{section}_"
+        return {
+            key.removeprefix(prefix): value
+            for key, value in translations.items()
+            if key.startswith(prefix)
+        }
+
     async def get_device_categories(self) -> Dict[str, str]:
-        """Gibt die Geräte-Kategorien-Übersetzungen zurück."""
-        try:
-            translations = await async_get_translations(
-                self.hass, self.hass.config.language, "entity", [DOMAIN]
-            )
-            
-            # Korrekte Struktur: entity.device_categories
-            entity_translations = translations.get("entity", {})
-            device_categories = entity_translations.get("device_categories", {})
-            
-            _LOGGER.debug("Geräte-Kategorien aus Übersetzungen geladen: %s", device_categories)
-            return device_categories
-            
-        except Exception as e:
-            _LOGGER.warning("Fehler beim Laden der Geräte-Kategorien-Übersetzungen: %s", e)
-            return {}
-    
+        """Gibt die übersetzten Gerätekategorien zurück."""
+        return await self._get_common_text("device_category")
+
     async def get_ui_text(self) -> Dict[str, str]:
-        """Gibt die UI-Texte zurück."""
-        try:
-            translations = await async_get_translations(
-                self.hass, self.hass.config.language, "config", [DOMAIN]
-            )
-            
-            # UI-Texte aus den Übersetzungen extrahieren
-            ui_text = translations.get("ui_text", {})
-            
-            _LOGGER.debug("UI-Texte aus Übersetzungen geladen: %s", ui_text)
-            return ui_text
-            
-        except Exception as e:
-            _LOGGER.warning("Fehler beim Laden der UI-Texte: %s", e)
-            return {}
-    
+        """Gibt die Texte zum Zählen der Sensoren zurück."""
+        return await self._get_common_text("ui")
+
     async def get_error_messages(self) -> Dict[str, str]:
-        """Gibt die Fehlermeldungen zurück."""
-        try:
-            translations = await async_get_translations(
-                self.hass, self.hass.config.language, "config", [DOMAIN]
-            )
-            
-            # Fehlermeldungen aus den Übersetzungen extrahieren
-            error_messages = translations.get("error_messages", {})
-            
-            _LOGGER.debug("Fehlermeldungen aus Übersetzungen geladen: %s", error_messages)
-            return error_messages
-            
-        except Exception as e:
-            _LOGGER.warning("Fehler beim Laden der Fehlermeldungen: %s", e)
-            return {}
-    
+        """Gibt die übersetzten Fehlermeldungen zurück."""
+        return await self._get_common_text("error")
+
     async def get_state_text(self) -> Dict[str, str]:
-        """Gibt die Zustands-Texte zurück."""
-        try:
-            translations = await async_get_translations(
-                self.hass, self.hass.config.language, "state", [DOMAIN]
-            )
-            return translations
-        except Exception as e:
-            _LOGGER.warning("Fehler beim Laden der Zustands-Texte: %s", e)
-            return {}
-    
+        """Gibt die übersetzten Zustände zurück."""
+        return await self._get_common_text("state")
+
     def format_field_name(self, field_name: str, sensor_names: Optional[Dict[str, str]] = None) -> str:
         """Gibt den übersetzten Namen des Sensors zurück."""
-        if sensor_names and field_name in sensor_names:
-            return sensor_names[field_name]
+        if sensor_names:
+            return sensor_names.get(sensor_translation_key(field_name), field_name)
         
         # Fallback: Verwende den ursprünglichen Feldnamen
         return field_name
     
     def format_device_category(self, category: str, device_categories: Optional[Dict[str, str]] = None) -> str:
         """Gibt den übersetzten Namen der Gerätekategorie zurück."""
-        if device_categories and category in device_categories:
-            return device_categories[category]
+        if device_categories:
+            return device_categories.get(category.lower(), category)
         
         # Fallback: Verwende den ursprünglichen Kategorienamen
         return category
@@ -152,9 +132,7 @@ class TranslationHelper:
             debug_info["config_translations"] = config_translations
             
             # State-Übersetzungen laden
-            state_translations = await async_get_translations(
-                self.hass, self.hass.config.language, "state", [DOMAIN]
-            )
+            state_translations = await self.get_state_text()
             debug_info["state_translations"] = state_translations
             
             # Spezifische Sensor-Namen extrahieren
