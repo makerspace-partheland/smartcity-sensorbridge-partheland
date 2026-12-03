@@ -125,8 +125,8 @@ async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass
     ]
     hazel = entities[0]
     assert hazel.native_value == "none"
-    assert hazel.device_info["identifiers"] == {(DOMAIN, DWD_POLLEN_DEVICE_ID)}
-    assert hazel.device_info["manufacturer"] == "Deutscher Wetterdienst"
+    assert hazel.device_info.identifiers == {(DOMAIN, DWD_POLLEN_DEVICE_ID)}
+    assert hazel.device_info.manufacturer == "Deutscher Wetterdienst"
     assert hazel.extra_state_attributes == {
         "level_raw": "0",
         "tomorrow": "0-1",

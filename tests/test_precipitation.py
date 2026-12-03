@@ -150,10 +150,10 @@ async def test_precipitation_entities_have_stable_identity_and_semantics(hass):
     assert last_hour.state_class is None
     assert today.state_class == SensorStateClass.TOTAL
     assert today.last_reset.isoformat() == "2026-07-23T00:00:00+02:00"
-    assert last_hour.device_info["identifiers"] == {
+    assert last_hour.device_info.identifiers == {
         (DOMAIN, "supplemental:dwd_precipitation:07362")
     }
-    assert last_hour.device_info["manufacturer"] == "Deutscher Wetterdienst"
+    assert last_hour.device_info.manufacturer == "Deutscher Wetterdienst"
 
 
 async def test_coordinator_reparses_cached_archive_after_not_modified(

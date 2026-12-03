@@ -154,10 +154,10 @@ async def test_geobox_entities_have_stable_identity_and_semantics(hass):
     assert solar_radiation_last_hour.state_class is None
     assert solar_radiation_last_hour.native_unit_of_measurement == "Wh/m²"
     assert timestamp.device_class == SensorDeviceClass.TIMESTAMP
-    assert temperature.device_info["identifiers"] == {
+    assert temperature.device_info.identifiers == {
         (DOMAIN, GEOBOX_BRANDIS_DEVICE_ID)
     }
-    assert temperature.device_info["manufacturer"] == "LfULG Sachsen"
+    assert temperature.device_info.manufacturer == "LfULG Sachsen"
 
 
 async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
