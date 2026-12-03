@@ -74,7 +74,7 @@ logger:
 
 Der Marketplace zeigt neue Versionen unter **Einstellungen** → **Updates** an. Nach einem Update ist ein Neustart nötig.
 
-Zuletzt erfolgreich getestet mit Home Assistant 2026.11.3.
+Zuletzt erfolgreich getestet mit Home Assistant 2026.12.0.
 
 Bei manueller Installation muss die aktuelle Version heruntergeladen und über die vorhandenen Dateien kopiert werden.
 
