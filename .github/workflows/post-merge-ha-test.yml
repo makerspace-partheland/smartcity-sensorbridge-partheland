@@ -126,7 +126,14 @@ jobs:
       - name: Offiziellen Home-Assistant-Teststand ermitteln
         if: steps.previous.outputs.passed != 'true'
         id: test-stack
-        run: python3 .github/scripts/update_requirements.py --test-stack >> "$GITHUB_OUTPUT"
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate-sha }}
+        run: |
+          args=(--test-stack --uv-config "$RUNNER_TEMP/sensorbridge-uv.toml")
+          if [[ -n "$CANDIDATE_SHA" ]]; then
+            args+=(--marketplace-release)
+          fi
+          python3 .github/scripts/update_requirements.py "${args[@]}" >> "$GITHUB_OUTPUT"
 
       - name: Python einrichten
         if: steps.previous.outputs.passed != 'true'
@@ -142,9 +149,9 @@ jobs:
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/sensorbridge-uv"
           "$RUNNER_TEMP/sensorbridge-uv/bin/python" -m pip install --only-binary=:all: --require-hashes -r .github/requirements-ci.txt
-          cutoff=$(date -u -d '168 hours ago' +%Y-%m-%dT%H:%M:%SZ)
           "$RUNNER_TEMP/sensorbridge-uv/bin/uv" pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
-            --exclude-newer "$cutoff" -r requirements_test.txt "pytest-homeassistant==$TESTED_HA"
+            --config-file "$RUNNER_TEMP/sensorbridge-uv.toml" -c "$RUNNER_TEMP/sensorbridge-uv.constraints.txt" \
+            -r requirements_test.txt "pytest-homeassistant==$TESTED_HA"
 
       - name: Laufzeitabhängigkeiten der Integration installieren
         if: steps.previous.outputs.passed != 'true'
@@ -159,10 +166,9 @@ jobs:
             if type == "array" and all(.[]; type == "string" and length > 0 and (test("[\\r\\n]") | not))
             then .[] else error("Ungültige Laufzeitabhängigkeiten im Manifest") end' "$manifest" > "$requirements_file"
           mapfile -t runtime_requirements < "$requirements_file"
-          cutoff=$(date -u -d '168 hours ago' +%Y-%m-%dT%H:%M:%SZ)
           "$RUNNER_TEMP/sensorbridge-uv/bin/uv" --version
           "$RUNNER_TEMP/sensorbridge-uv/bin/uv" pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
-            --exclude-newer "$cutoff" -c "$constraints" -r requirements_test.txt \
+            --config-file "$RUNNER_TEMP/sensorbridge-uv.toml" -c "$constraints" -r requirements_test.txt \
             "pytest-homeassistant==$TESTED_HA" -- "${runtime_requirements[@]}"
 
       - name: Lint und Paketerfassung prüfen

@@ -4,6 +4,8 @@ import logging
 from datetime import timedelta
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import EntityPlatform
 from pytest_homeassistant.common import MockConfigEntry
@@ -113,6 +115,32 @@ def test_sensor_leaves_entity_id_assignment_to_registry(hass):
 
     assert sensor.entity_id is None
     assert sensor.suggested_object_id == "temperature"
+
+
+@pytest.mark.parametrize(
+    ("field", "translation_key", "label"),
+    [
+        ("PM2.5", "legacy_pm2_5", "PM 2.5"),
+        ("UV-Intensitaet", "legacy_uv_intensitaet", "UV Intensity"),
+    ],
+)
+async def test_legacy_sensor_keeps_the_name_and_unique_id(hass, field, translation_key, label):
+    coordinator, config_service = _sensor_dependencies(hass)
+    config_service.get_sensor_names.return_value = {
+        translation_key: label,
+        "pm2_5": "PM2.5",
+    }
+    sensor = SensorBridgeSensor(
+        coordinator,
+        {"device_id": "station", "sensor_type": field},
+        config_service,
+    )
+
+    await sensor._load_sensor_attributes()
+
+    assert sensor.translation_key == translation_key
+    assert sensor.unique_id == f"station_{field}"
+    assert sensor.name == label
 
 
 async def test_reload_preserves_registry_identity_without_suffix_drift(hass):

@@ -65,10 +65,16 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
         f"https://pypi.org/pypi/{package}/2026.11.1/json": {
             "info": {"requires_dist": ["homeassistant==2026.11.1", "paho-mqtt==2.1.0"]},
         },
+        f"https://pypi.org/pypi/{package}/2026.11.2/json": {
+            "info": {"requires_dist": ["homeassistant==2026.11.2", "paho-mqtt==2.1.0"]},
+        },
         "https://pypi.org/pypi/homeassistant/json": {
             "releases": {"2026.11.1": old, "2026.11.2": recent, "2026.11.3": fresh},
         },
         "https://pypi.org/pypi/homeassistant/2026.11.1/json": {
+            "info": {"requires_python": ">=3.14.2"},
+        },
+        "https://pypi.org/pypi/homeassistant/2026.11.2/json": {
             "info": {"requires_python": ">=3.14.2"},
         },
         "https://pypi.org/pypi/homeassistant/2026.9.3/json": {
@@ -102,6 +108,10 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
     original_manifest = '{"requirements": ["paho-mqtt>=2.1.0"], "version": "1.6.2"}\n'
     manifest.write_text(original_manifest, encoding="utf-8")
 
+    marketplace = tmp_path / "hacs.json"
+    initial_metadata = {"name": "SensorBridge", "country": ["DE"], "homeassistant": "2026.9.3"}
+    marketplace.write_text(json.dumps(initial_metadata), encoding="utf-8")
+
     assert UPDATE_REQUIREMENTS.fetch_pytest_ha_version() == "2026.11.2"
     assert UPDATE_REQUIREMENTS.main("2026.11.1") == 0
     assert requirements.read_text() == (
@@ -111,9 +121,34 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
     assert "Python 3.14.2 oder neuer" in readme.read_text()
     assert "Home Assistant 2026.11.1 oder neuer" in readme.read_text()
     assert "Zuletzt erfolgreich getestet mit Home Assistant 2026.11.1." in readme.read_text()
-    before = (requirements.read_bytes(), readme.read_bytes())
+    assert json.loads(marketplace.read_text()) == {**initial_metadata, "homeassistant": "2026.11.1"}
+    before = (requirements.read_bytes(), readme.read_bytes(), marketplace.read_bytes())
     assert UPDATE_REQUIREMENTS.main("2026.11.1") == 0
-    assert before == (requirements.read_bytes(), readme.read_bytes())
+    assert before == (requirements.read_bytes(), readme.read_bytes(), marketplace.read_bytes())
+
+    assert UPDATE_REQUIREMENTS.main("2026.11.2") == 0
+    assert "Home Assistant 2026.11.1 oder neuer" in readme.read_text()
+    assert "Zuletzt erfolgreich getestet mit Home Assistant 2026.11.2." in readme.read_text()
+    assert marketplace.read_bytes() == before[2]
+
+
+@pytest.mark.parametrize(
+    ("minimum", "accepted"),
+    [("2026.12.0", True), ("2026.11.3", True), ("2026.11.2", False), ("2027.1.0b1", False), (None, False)],
+)
+def test_marketplace_release_minimum(monkeypatch, tmp_path, minimum, accepted):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "hacs.json").write_text(json.dumps({"homeassistant": minimum}), encoding="utf-8")
+    monkeypatch.setattr(
+        UPDATE_REQUIREMENTS, "eligible_package_versions",
+        lambda _: ["2026.11.2", "2026.12.0", "2026.11.3", "2027.1.0b1"],
+    )
+
+    if accepted:
+        assert UPDATE_REQUIREMENTS.marketplace_release_minimum() == minimum
+    else:
+        with pytest.raises(SystemExit, match="Marketplace-Mindestversion"):
+            UPDATE_REQUIREMENTS.marketplace_release_minimum()
 
 
 @pytest.mark.parametrize("version", [None, "2026.11.1"])

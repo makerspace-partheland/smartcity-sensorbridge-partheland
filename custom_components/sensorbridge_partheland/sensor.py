@@ -33,6 +33,7 @@ from .const import (
 from .coordinator import SensorBridgeCoordinator
 from .interfaces import ConfigServiceProtocol
 from .runtime import SensorBridgeConfigEntry
+from .translation_helper import sensor_translation_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -364,8 +365,7 @@ class SensorBridgeSensor(SensorEntity):
             "unique_id", f"{device_id}_{sensor_name}"
         )
 
-        # HA 2025 Translation-API: translation_key setzen
-        self._attr_translation_key = sensor_name
+        self._attr_translation_key = sensor_translation_key(sensor_name)
 
         device_name = entity_data.get("device_name", device_id)
 
@@ -502,7 +502,7 @@ class SensorBridgeSensor(SensorEntity):
             # Anzeigename aus Übersetzung auffüllen, damit die UI-Felder nicht leer sind
             try:
                 sensor_names = await self.config_service.get_sensor_names()
-                translated = sensor_names.get(sensor_name)
+                translated = sensor_names.get(self._attr_translation_key)
                 self._attr_name = translated or sensor_name
             except Exception as name_err:
                 _LOGGER.debug("Konnte übersetzten Namen nicht laden: %s", name_err)
@@ -808,7 +808,7 @@ class SensorBridgeSensor(SensorEntity):
     async def _test_translation_on_add(self) -> None:
         """Testet die Translation beim Hinzufügen zur Hass."""
         try:
-            sensor_name = self.entity_data.get("sensor_type", "")
+            sensor_name = self._attr_translation_key
 
             # Translation-API direkt testen
 

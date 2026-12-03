@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import slugify
 
 from .interfaces import EntityFactoryProtocol, ConfigServiceProtocol
+from .translation_helper import sensor_translation_key
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -100,7 +101,9 @@ class EntityFactory(EntityFactoryProtocol):
             device_classes = self._field_mapping.get("device_classes", {})
             
             # Übersetzten Namen
-            translated_name = self._sensor_names.get(sensor_name, sensor_name)
+            translated_name = self._sensor_names.get(
+                sensor_translation_key(sensor_name), sensor_name
+            )
             
             # Device-Class bestimmen
             device_class = device_classes.get(sensor_name)

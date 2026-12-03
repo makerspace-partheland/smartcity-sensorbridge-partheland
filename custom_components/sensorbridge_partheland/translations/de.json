@@ -1,6 +1,5 @@
 {
   "config": {
-    "title": "SmartCity SensorBridge Partheland",
     "step": {
       "user": {
         "title": "Messquellen auswählen",
@@ -64,11 +63,6 @@
       "already_configured": "Integration ist bereits konfiguriert",
       "no_devices_available": "Keine Messquellen verfügbar",
       "single_instance_allowed": "Es ist nur eine Instanz der Integration erlaubt. Nutze 'Konfigurieren', um weitere Messquellen hinzuzufügen."
-    },
-    "ui_text": {
-      "sensor": "Sensor",
-      "sensors": "Sensoren",
-      "sensor_count": "Sensoren"
     }
   },
   "options": {
@@ -174,7 +168,7 @@
       }
     },
     "sensor": {
-      "__device_meta": {
+      "legacy_device_meta": {
         "name": "Gerätestatus",
         "state_attributes": {
           "device_id": {
@@ -206,55 +200,55 @@
           }
         }
       },
-      "Beleuchtungsstaerke": {
+      "legacy_beleuchtungsstaerke": {
         "name": "Beleuchtungsstärke"
       },
-      "Lautstaerke": {
+      "legacy_lautstaerke": {
         "name": "Lautstärke"
       },
-      "Lautstaerke_Max": {
+      "legacy_lautstaerke_max": {
         "name": "Maximale Lautstärke"
       },
-      "UV-Intensitaet": {
+      "legacy_uv_intensitaet": {
         "name": "UV-Intensität"
       },
-      "GehaeuseTemp": {
+      "legacy_gehaeusetemp": {
         "name": "Gehäusetemperatur"
       },
-      "PM10_Max": {
+      "legacy_pm10_max": {
         "name": "PM10 Max"
       },
-      "PM25_Max": {
+      "legacy_pm25_max": {
         "name": "PM2.5 Max"
       },
-      "PM10": {
+      "legacy_pm10": {
         "name": "PM10"
       },
-      "PM2.5": {
+      "legacy_pm2_5": {
         "name": "PM2.5"
       },
-      "PM25": {
+      "legacy_pm25": {
         "name": "PM2.5"
       },
-      "Temperatur": {
+      "legacy_temperatur": {
         "name": "Temperatur"
       },
-      "LuftTemp": {
+      "legacy_lufttemp": {
         "name": "Lufttemperatur"
       },
-      "WasserTemp": {
+      "legacy_wassertemp": {
         "name": "Wassertemperatur"
       },
-      "TempC_SHT": {
+      "legacy_tempc_sht": {
         "name": "Temperatur"
       },
-      "TempC_DS": {
+      "legacy_tempc_ds": {
         "name": "Temperatur"
       },
-      "WasserTemp_1": {
+      "legacy_wassertemp_1": {
         "name": "Wassertemperatur 1"
       },
-      "WasserTemp_2": {
+      "legacy_wassertemp_2": {
         "name": "Wassertemperatur 2"
       },
       "water_level": {
@@ -263,16 +257,16 @@
       "water_temp": {
         "name": "Wassertemperatur"
       },
-      "TempC1": {
+      "legacy_tempc1": {
         "name": "Temperatur 1"
       },
-      "TempC2": {
+      "legacy_tempc2": {
         "name": "Temperatur 2"
       },
-      "Luftfeuchte": {
+      "legacy_luftfeuchte": {
         "name": "Luftfeuchte"
       },
-      "Luftdruck": {
+      "legacy_luftdruck": {
         "name": "Luftdruck"
       },
       "temperature_case": {
@@ -534,21 +528,29 @@
       "geobox_measurement_time": {
         "name": "Letzte Messung"
       }
-    },
-    "device_categories": {
-      "senseBox": "senseBox:home",
-      "Temperature": "Temperatursensor",
-      "WaterLevel": "Wassersensor",
-      "Moisture": "Boden- und Blattsensor",
-      "MedianEntities": "senseBox:home Median",
-      "Unknown": "Unbekanntes Gerät"
     }
   },
-  "state": {
-    "connected": "Verbunden",
-    "disconnected": "Getrennt",
-    "online": "Online",
-    "offline": "Offline",
-    "stale": "Veraltet"
+  "common": {
+    "device_category_sensebox": "senseBox:home",
+    "device_category_temperature": "Temperatursensor",
+    "device_category_waterlevel": "Wassersensor",
+    "device_category_moisture": "Boden- und Blattsensor",
+    "device_category_medianentities": "senseBox:home Median",
+    "device_category_unknown": "Unbekanntes Gerät",
+    "ui_sensor": "Sensor",
+    "ui_sensors": "Sensoren",
+    "ui_sensor_count": "Sensoren",
+    "error_mqtt_connection": "Verbindung zum MQTT-Server fehlgeschlagen",
+    "error_config_validation": "Die Konfigurationsdatei ist ungültig",
+    "error_message_parsing": "Sensordaten konnten nicht verarbeitet werden",
+    "error_entity_creation": "Sensoren konnten nicht angelegt werden",
+    "error_sensor_bridge": "Ein Fehler ist aufgetreten",
+    "error_unknown_error": "Ein unerwarteter Fehler ist aufgetreten",
+    "error_error_handling": "Der Fehler konnte nicht verarbeitet werden",
+    "state_connected": "Verbunden",
+    "state_disconnected": "Getrennt",
+    "state_online": "Online",
+    "state_offline": "Offline",
+    "state_stale": "Veraltet"
   }
 }
