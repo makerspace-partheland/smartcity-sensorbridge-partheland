@@ -65,10 +65,16 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
         f"https://pypi.org/pypi/{package}/2026.11.1/json": {
             "info": {"requires_dist": ["homeassistant==2026.11.1", "paho-mqtt==2.1.0"]},
         },
+        f"https://pypi.org/pypi/{package}/2026.11.2/json": {
+            "info": {"requires_dist": ["homeassistant==2026.11.2", "paho-mqtt==2.1.0"]},
+        },
         "https://pypi.org/pypi/homeassistant/json": {
             "releases": {"2026.11.1": old, "2026.11.2": recent, "2026.11.3": fresh},
         },
         "https://pypi.org/pypi/homeassistant/2026.11.1/json": {
+            "info": {"requires_python": ">=3.14.2"},
+        },
+        "https://pypi.org/pypi/homeassistant/2026.11.2/json": {
             "info": {"requires_python": ">=3.14.2"},
         },
         "https://pypi.org/pypi/homeassistant/2026.9.3/json": {
@@ -119,6 +125,11 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
     before = (requirements.read_bytes(), readme.read_bytes(), marketplace.read_bytes())
     assert UPDATE_REQUIREMENTS.main("2026.11.1") == 0
     assert before == (requirements.read_bytes(), readme.read_bytes(), marketplace.read_bytes())
+
+    assert UPDATE_REQUIREMENTS.main("2026.11.2") == 0
+    assert "Home Assistant 2026.11.1 oder neuer" in readme.read_text()
+    assert "Zuletzt erfolgreich getestet mit Home Assistant 2026.11.2." in readme.read_text()
+    assert marketplace.read_bytes() == before[2]
 
 
 @pytest.mark.parametrize(

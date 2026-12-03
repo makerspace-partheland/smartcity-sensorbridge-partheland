@@ -145,6 +145,37 @@ def fetch_package_info(package: str, version: str) -> dict:
         return json.load(resp)["info"]
 
 
+def write_test_stack_uv_config(path: Path, version: str) -> None:
+    """Keep the cooldown for dependencies outside the pinned HA test stack."""
+    constraints_url = (
+        "https://raw.githubusercontent.com/home-assistant/core/"
+        f"{version}/homeassistant/package_constraints.txt"
+    )
+    with urllib.request.urlopen(constraints_url, timeout=20) as response:
+        constraints = response.read().decode("utf-8")
+    path.with_suffix(".constraints.txt").write_text(constraints, encoding="utf-8")
+
+    requirements = constraints.splitlines()
+    for package in HOME_ASSISTANT_TEST_PACKAGES:
+        metadata = fetch_package_info(package, version)
+        requirements.extend(metadata.get("requires_dist") or [])
+
+    packages = set(HOME_ASSISTANT_TEST_PACKAGES)
+    for line in requirements:
+        requirement = parse_requirement_line(line)
+        if (
+            requirement
+            and requirement.operator == "=="
+            and requirement.marker is None
+            and "*" not in requirement.version
+        ):
+            packages.add(requirement.package.lower())
+
+    lines = [f'exclude-newer = "{MIN_RELEASE_AGE_DAYS} days"', "", "[exclude-newer-package]"]
+    lines.extend(f'{json.dumps(package)} = false' for package in sorted(packages))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def fetch_pytest_ha_requirements(version: str) -> Dict[str, str]:
     """Read requirements from the selected pytest-homeassistant release."""
     PYTEST_HA_DEPENDENT_PACKAGES.clear()
@@ -430,7 +461,7 @@ def update_readme(
 
 
 def update_marketplace_minimum(version: str, changes: List[str]) -> None:
-    """Synchronize the Marketplace minimum after a successful HA test run."""
+    """Write the selected Marketplace minimum."""
     if not HACS_PATH.exists():
         return
     metadata = json.loads(HACS_PATH.read_text(encoding="utf-8"))
@@ -442,10 +473,8 @@ def update_marketplace_minimum(version: str, changes: List[str]) -> None:
         changes.append(f"hacs.json: Home-Assistant-Mindestversion auf {version} aktualisiert")
 
 
-def marketplace_release_minimum() -> str:
-    """Accept the latest stable Home Assistant release or its predecessor."""
-    version = json.loads(HACS_PATH.read_text(encoding="utf-8")).get("homeassistant")
-    recent = sorted(
+def recent_homeassistant_releases() -> list[str]:
+    return sorted(
         (
             release for release in eligible_package_versions("homeassistant")
             if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release)
@@ -453,7 +482,12 @@ def marketplace_release_minimum() -> str:
         key=numeric_tuple,
         reverse=True,
     )[:2]
-    if version not in recent:
+
+
+def marketplace_release_minimum() -> str:
+    """Accept the latest stable Home Assistant release or its predecessor."""
+    version = json.loads(HACS_PATH.read_text(encoding="utf-8")).get("homeassistant")
+    if version not in recent_homeassistant_releases():
         raise SystemExit(
             "Die Marketplace-Mindestversion muss eine der beiden neuesten "
             "stabilen Home-Assistant-Versionen sein."
@@ -531,6 +565,15 @@ def main(tested_homeassistant_version: Optional[str] = None) -> int:
     ha_versions = {extract_homeassistant_version(path) for path in REQ_FILES}
     ha_versions.discard(None)
     ha_versions.add(pytest_ha_version)
+    marketplace_minimum = None
+    if HACS_PATH.exists():
+        marketplace_minimum = json.loads(HACS_PATH.read_text(encoding="utf-8")).get("homeassistant")
+        if tested_homeassistant_version:
+            recent = recent_homeassistant_releases()
+            if tested_homeassistant_version in recent and marketplace_minimum not in recent:
+                marketplace_minimum = tested_homeassistant_version
+        if marketplace_minimum:
+            ha_versions.add(marketplace_minimum)
     python_versions = {version: minimum_python_version(version) for version in sorted(ha_versions)}
 
     for path in REQ_FILES:
@@ -540,10 +583,13 @@ def main(tested_homeassistant_version: Optional[str] = None) -> int:
     ha_version = extract_homeassistant_version('requirements_test.txt')
     if ha_version is None:
         ha_version = extract_homeassistant_version('requirements.txt')
-    if ha_version:
-        update_readme(ha_version, changes, python_versions[ha_version], tested_homeassistant_version)
-        if ha_version == tested_homeassistant_version:
-            update_marketplace_minimum(ha_version, changes)
+    if marketplace_minimum:
+        update_marketplace_minimum(marketplace_minimum, changes)
+    documented_minimum = marketplace_minimum or ha_version
+    if documented_minimum:
+        update_readme(
+            documented_minimum, changes, python_versions[documented_minimum], tested_homeassistant_version
+        )
 
     if changes:
         print("Dependency updates applied:")
@@ -563,12 +609,17 @@ if __name__ == "__main__":
     )
     parser.add_argument("--test-stack", action="store_true", help="Print GitHub Actions test outputs.")
     parser.add_argument("--marketplace-release", action="store_true", help="Test the Marketplace minimum for a release.")
+    parser.add_argument("--uv-config", type=Path, help="Write the cooldown settings for the HA test stack.")
     args = parser.parse_args()
+    if args.uv_config and not args.test_stack:
+        parser.error("--uv-config erfordert --test-stack")
     if args.marketplace_release and not args.test_stack:
         parser.error("--marketplace-release erfordert --test-stack")
     if args.test_stack:
         minimum = marketplace_release_minimum() if args.marketplace_release else None
         version, _ = fetch_test_stack(minimum)
+        if args.uv_config:
+            write_test_stack_uv_config(args.uv_config, version)
         print(f"homeassistant_version={version}")
         print(f"python_version=~{minimum_python_version(version)}")
     else:

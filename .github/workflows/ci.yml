@@ -74,7 +74,7 @@ jobs:
 
       - name: Offiziellen Home-Assistant-Teststand ermitteln
         id: test-stack
-        run: python3 .github/scripts/update_requirements.py --test-stack >> "$GITHUB_OUTPUT"
+        run: python3 .github/scripts/update_requirements.py --test-stack --uv-config "$RUNNER_TEMP/sensorbridge-uv.toml" >> "$GITHUB_OUTPUT"
 
       - name: Python einrichten
         uses: actions/setup-python@v7.1.0
@@ -88,9 +88,9 @@ jobs:
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/sensorbridge-uv"
           "$RUNNER_TEMP/sensorbridge-uv/bin/python" -m pip install --only-binary=:all: --require-hashes -r .github/requirements-ci.txt
-          cutoff=$(date -u -d '168 hours ago' +%Y-%m-%dT%H:%M:%SZ)
           "$RUNNER_TEMP/sensorbridge-uv/bin/uv" pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
-            --exclude-newer "$cutoff" -r requirements_test.txt "pytest-homeassistant==$TESTED_HA"
+            --config-file "$RUNNER_TEMP/sensorbridge-uv.toml" -c "$RUNNER_TEMP/sensorbridge-uv.constraints.txt" \
+            -r requirements_test.txt "pytest-homeassistant==$TESTED_HA"
 
       - name: Lint (flake8)
         run: |
