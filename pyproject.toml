@@ -5,5 +5,11 @@ addopts = "-p no:respx"
 pythonpath = ["."]
 testpaths = ["tests"]
 
+[tool.mypy]
+python_version = "3.14"
+strict = true
+follow_imports = "silent"
+files = ["custom_components/sensorbridge_partheland"]
+
 [tool.uv.pip]
 exclude-newer-package = { homeassistant = false, pytest-homeassistant = false }

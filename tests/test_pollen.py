@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from freezegun import freeze_time
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
@@ -17,9 +18,10 @@ from custom_components.sensorbridge_partheland.const import (
     DOMAIN,
     DWD_POLLEN_DEVICE_ID,
     DWD_POLLEN_SOURCE,
+    DWD_POLLEN_URL,
 )
+from custom_components.sensorbridge_partheland.coordinator import DwdPollenCoordinator
 from custom_components.sensorbridge_partheland.pollen import (
-    DwdPollenCoordinator,
     PollenDataError,
     create_pollen_entities,
     parse_dwd_pollen,
@@ -100,18 +102,35 @@ def test_parse_dwd_pollen_rejects_missing_region_unknown_level_and_stale_data():
         )
 
 
-async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass):
+async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass, mocker):
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.json = AsyncMock(side_effect=[_payload(), {"content": None}, _payload()])
+    session = Mock()
+    session.get.return_value = response
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.coordinator.async_get_clientsession",
+        return_value=session,
+    )
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     coordinator = DwdPollenCoordinator(hass, entry)
-    coordinator.async_set_updated_data(
-        parse_dwd_pollen(
-            _payload(),
-            now=datetime(2026, 7, 23, 12, tzinfo=UTC),
-        )
-    )
-
     entities = create_pollen_entities(coordinator)
+    hazel = entities[0]
+    assert coordinator.update_interval == timedelta(hours=1)
+
+    with freeze_time("2026-07-23T12:00:00+00:00", real_asyncio=True):
+        await coordinator.async_refresh()
+        assert hazel.available is True
+        assert hazel.native_value == "none"
+
+        await coordinator.async_refresh()
+        assert hazel.available is False
+
+        await coordinator.async_refresh()
+        assert hazel.available is True
+
+    assert session.get.call_args.args == (DWD_POLLEN_URL,)
 
     assert [entity.unique_id for entity in entities] == [
         "dwd_pollen:81:hazel",
@@ -123,7 +142,6 @@ async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass
         "dwd_pollen:81:mugwort",
         "dwd_pollen:81:ragweed",
     ]
-    hazel = entities[0]
     assert hazel.native_value == "none"
     assert hazel.device_info.identifiers == {(DOMAIN, DWD_POLLEN_DEVICE_ID)}
     assert hazel.device_info.manufacturer == "Deutscher Wetterdienst"
@@ -165,7 +183,7 @@ async def test_removing_pollen_device_disables_and_stops_source(hass):
 
     assert await async_remove_config_entry_device(hass, entry, device) is True
 
-    assert entry.data[CONF_INCLUDE_DWD_POLLEN] is False
+    assert entry.options[CONF_INCLUDE_DWD_POLLEN] is False
     coordinator.async_shutdown.assert_awaited_once_with()
     assert (
         DWD_POLLEN_SOURCE not in entry.runtime_data.supplemental_coordinators
@@ -197,7 +215,7 @@ async def test_failed_pollen_shutdown_keeps_runtime_reference(hass):
 
     assert await async_remove_config_entry_device(hass, entry, device) is False
 
-    assert entry.data[CONF_INCLUDE_DWD_POLLEN] is False
+    assert entry.options[CONF_INCLUDE_DWD_POLLEN] is False
     assert (
         entry.runtime_data.supplemental_coordinators[DWD_POLLEN_SOURCE]
         is coordinator

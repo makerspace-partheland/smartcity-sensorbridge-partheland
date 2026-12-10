@@ -10,16 +10,30 @@ import time
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
+from aiohttp import ClientError, ClientTimeout
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .mqtt_service import MQTTConnectionError, MQTTSubscriptionError
+from .runtime import entry_settings
 from .const import (
     DEFAULT_SCAN_INTERVAL,
+    DWD_POLLEN_URL,
+    DWD_PRECIPITATION_STATIONS,
+    GEOBOX_BRANDIS_URL,
     EVENT_MQTT_CONNECTED,
     EVENT_MQTT_DISCONNECTED,
     EVENT_SENSOR_DATA_RECEIVED,
+)
+from .geobox import GEOBOX_BRANDIS_STATION_ID, GeoBoxDataError, parse_geobox_brandis
+from .pollen import PollenDataError, parse_dwd_pollen
+from .precipitation import (
+    PrecipitationDataError,
+    async_read_precipitation_archive,
+    parse_dwd_precipitation,
 )
 from .interfaces import (
     ConfigServiceProtocol,
@@ -31,6 +45,38 @@ from .interfaces import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_GEOBOX_OUT_FIELDS = (
+    "de_id,de_label,de_lng,de_lat,de_datetime,de_ta200,de_prec,"
+    "de_prec_sum,de_rh200,de_gr200,de_wv200"
+)
+
+
+async def async_selected_topics(
+    config_service: ConfigServiceProtocol,
+    selected_devices: list[str],
+    selected_medians: list[str],
+) -> list[str]:
+    """Ermittelt für jede gewählte Quelle das zu bestätigende MQTT-Topic."""
+    topics: list[str] = []
+    for device_id in selected_devices:
+        device = await config_service.get_device_by_id(device_id)
+        topic = device.get("topic_pattern") if device else None
+        if not isinstance(topic, str) or not topic:
+            raise MQTTSubscriptionError(f"Kein MQTT-Topic für Messstelle {device_id}")
+        topics.append(topic)
+
+    if selected_medians:
+        medians = {
+            median["id"]: median.get("topic_pattern")
+            for median in await config_service.get_median_entities()
+            if isinstance(median, dict) and "id" in median
+        }
+        for median_id in selected_medians:
+            topic = medians.get(median_id)
+            if not isinstance(topic, str) or not topic:
+                raise MQTTSubscriptionError(f"Kein MQTT-Topic für Median {median_id}")
+            topics.append(topic)
+    return list(dict.fromkeys(topics))
 
 
 class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
@@ -66,8 +112,9 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         self.error_handler = error_handler
         
         # Konfiguration
-        self.selected_devices: List[str] = entry.data.get("selected_devices", [])
-        self.selected_median_entities: List[str] = entry.data.get("selected_median_entities", [])
+        settings = entry_settings(entry)
+        self.selected_devices: List[str] = settings.get("selected_devices", [])
+        self.selected_median_entities: List[str] = settings.get("selected_median_entities", [])
         
         # Daten-Storage
         self._sensor_data: Dict[str, Dict[str, Any]] = {}
@@ -85,18 +132,18 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         
         _LOGGER.debug("Coordinator initialisiert für %d Geräte", len(self.selected_devices))
     
-    async def async_start(self) -> None:
-        """Startet den Coordinator, auch wenn MQTT zunächst nicht erreichbar ist."""
+    async def async_start(self) -> bool:
+        """Startet den Koordinator und meldet das Ergebnis der ersten Verbindungsprüfung."""
         try:
             _LOGGER.debug("Starte Coordinator")
             
-            # MQTT-Topics bestimmen
-            await self._setup_mqtt_topics()
+            topic_error = None
+            try:
+                await self._setup_mqtt_topics()
+                await self._subscribe_to_topics()
+            except MQTTSubscriptionError as err:
+                topic_error = UpdateFailed(str(err))
 
-            # Gewünschte Topics vor dem Verbindungsversuch registrieren, damit
-            # ein späterer Connect sie ohne Config-Entry-Reload abonnieren kann.
-            await self._subscribe_to_topics()
-            
             # Stale-Threshold anhand Keepalive konfigurieren (mind. 300s)
             try:
                 mqtt_conf = await self.config_service.get_mqtt_config()
@@ -137,13 +184,16 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 )
 
             try:
+                if topic_error is not None:
+                    raise topic_error
                 data = await self._async_update_data(initial=True)
             except UpdateFailed as err:
                 self.async_set_update_error(err)
-            else:
-                self.async_set_updated_data(data)
-            
+                return False
+
+            self.async_set_updated_data(data)
             _LOGGER.info("Coordinator gestartet")
+            return True
         except Exception as err:
             await self.error_handler.handle_error(
                 err, "Coordinator Start"
@@ -251,8 +301,17 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         """Health Check und Fallback-Mechanismus (MQTT-Daten kommen Push-basiert)."""
         _LOGGER.debug("Führe Health Check durch")
 
-        if not self._mqtt_topics:
-            return self._sensor_data.copy()
+        try:
+            if not self._mqtt_topics and (self.selected_devices or self.selected_median_entities):
+                await self._setup_mqtt_topics()
+                await self._subscribe_to_topics()
+            if not self._mqtt_topics:
+                return self._sensor_data.copy()
+            if initial:
+                await self.mqtt_service.async_verify_subscriptions(self._mqtt_topics)
+                return self._sensor_data.copy()
+        except (MQTTConnectionError, MQTTSubscriptionError) as err:
+            raise UpdateFailed(str(err)) from err
 
         if not self.mqtt_service.is_connected:
             _LOGGER.debug("MQTT-Verbindung nicht aktiv; starte Verbindung")
@@ -262,11 +321,6 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 raise UpdateFailed("MQTT nicht verbunden")
 
         if not self.mqtt_service.is_connected:
-            if initial:
-                _LOGGER.debug(
-                    "MQTT-Verbindung wird hergestellt; warte auf Connect-Event"
-                )
-                return self._sensor_data.copy()
             raise UpdateFailed("MQTT-Verbindung wird hergestellt")
 
         if not self.mqtt_service.subscriptions_ready:
@@ -341,55 +395,10 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
     
     async def _setup_mqtt_topics(self) -> None:
         """Richtet MQTT-Topics ein."""
-        try:
-            _LOGGER.debug("Richte MQTT-Topics ein")
-            topics: list[str] = []
+        self._mqtt_topics = await async_selected_topics(
+            self.config_service, self.selected_devices, self.selected_median_entities
+        )
 
-            # Topics für ausgewählte Geräte
-            for device_id in self.selected_devices:
-                device_info = await self.config_service.get_device_by_id(device_id)
-                if device_info:
-                    # Topic-Pattern aus der Geräte-Konfiguration verwenden
-                    topic_pattern = device_info.get("topic_pattern")
-                    if topic_pattern:
-                        # Topic-Pattern enthält bereits die Device-ID
-                        topic = topic_pattern
-                        topics.append(topic)
-                        _LOGGER.debug("Topic für %s: %s", device_id, topic)
-                    else:
-                        _LOGGER.warning("Kein topic_pattern für Gerät %s gefunden", device_id)
-            
-            # Topics für Median-Entities
-            for entity_id in self.selected_median_entities:
-                # Median-Entity Info laden (inkl. Fallback-Suchorte)
-                median_entities = await self.config_service.get_median_entities()
-                median_info = next(
-                    (entity for entity in median_entities if entity.get("id") == entity_id),
-                    None,
-                )
-
-                if median_info:
-                    topic_pattern = median_info.get("topic_pattern")
-                    if topic_pattern:
-                        topic = topic_pattern
-                        topics.append(topic)
-                        _LOGGER.debug("Median Topic für %s: %s", entity_id, topic)
-                    else:
-                        _LOGGER.warning(
-                            "Kein topic_pattern für Median-Entity %s gefunden", entity_id
-                        )
-                else:
-                    _LOGGER.warning(
-                        "Median-Entity %s nicht in der Konfiguration gefunden", entity_id
-                    )
-            
-            self._mqtt_topics = list(dict.fromkeys(topics))
-            _LOGGER.debug("MQTT-Topics eingerichtet: %s", self._mqtt_topics)
-            
-        except Exception as e:
-            await self.error_handler.handle_error(e, "Setup MQTT Topics")
-            raise
-    
     async def _subscribe_to_topics(self) -> None:
         """Abonniert MQTT-Topics."""
         try:
@@ -468,3 +477,148 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 device_entities.append(entity_data)
         
         return device_entities 
+
+
+class DwdPollenCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Lädt die DWD-Pollenflugvorhersage unabhängig von MQTT."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            logging.getLogger(f"{__package__}.pollen"),
+            name="DWD Pollenflug Tiefland Sachsen",
+            update_interval=timedelta(hours=1),
+            config_entry=entry,
+            always_update=False,
+        )
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        try:
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                DWD_POLLEN_URL,
+                timeout=ClientTimeout(total=10),
+            ) as response:
+                response.raise_for_status()
+                payload = await response.json(content_type=None)
+            return parse_dwd_pollen(payload)
+        except (ClientError, TimeoutError, PollenDataError, ValueError) as err:
+            raise UpdateFailed(
+                f"DWD-Pollenflug konnte nicht geladen werden: {err}"
+            ) from err
+
+
+class DwdPrecipitationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Lädt eine feste DWD-Niederschlagsstation unabhängig von MQTT."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, station_id: str
+    ) -> None:
+        station = DWD_PRECIPITATION_STATIONS[station_id]
+        super().__init__(
+            hass,
+            logging.getLogger(f"{__package__}.precipitation"),
+            name=f"DWD Niederschlag {station['name']}",
+            update_interval=timedelta(minutes=15),
+            config_entry=entry,
+            always_update=False,
+        )
+        self.station_id = station_id
+        self._url = station["url"]
+        self._etag: str | None = None
+        self._last_modified: str | None = None
+        self._archive: bytes | None = None
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        headers = {}
+        if self._etag:
+            headers["If-None-Match"] = self._etag
+        if self._last_modified:
+            headers["If-Modified-Since"] = self._last_modified
+        try:
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                self._url,
+                headers=headers,
+                timeout=ClientTimeout(total=15),
+            ) as response:
+                if response.status == 304 and self._archive is not None:
+                    return await self.hass.async_add_executor_job(
+                        parse_dwd_precipitation,
+                        self._archive,
+                        self.station_id,
+                    )
+                response.raise_for_status()
+                archive = await async_read_precipitation_archive(response)
+                etag = response.headers.get("ETag")
+                last_modified = response.headers.get("Last-Modified")
+            parsed = await self.hass.async_add_executor_job(
+                parse_dwd_precipitation, archive, self.station_id
+            )
+            self._archive = archive
+            self._etag = etag
+            self._last_modified = last_modified
+            return parsed
+        except (
+            ClientError,
+            TimeoutError,
+            PrecipitationDataError,
+            ValueError,
+        ) as err:
+            raise UpdateFailed(
+                f"DWD-Niederschlag {self.station_id} konnte nicht geladen werden: {err}"
+            ) from err
+
+
+class GeoBoxBrandisCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Lädt die öffentliche GeoBox-Station Brandis unabhängig von MQTT."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            logging.getLogger(f"{__package__}.geobox"),
+            name="GeoBox Agrarwetter Brandis",
+            update_interval=timedelta(minutes=15),
+            config_entry=entry,
+            always_update=False,
+        )
+        self._etag: str | None = None
+        self._payload: Any = None
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        headers = {"If-None-Match": self._etag} if self._etag else {}
+        try:
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                GEOBOX_BRANDIS_URL,
+                headers=headers,
+                params={
+                    "where": f"de_id='{GEOBOX_BRANDIS_STATION_ID}'",
+                    "outFields": _GEOBOX_OUT_FIELDS,
+                    "returnGeometry": "false",
+                    "f": "json",
+                },
+                timeout=ClientTimeout(total=15),
+            ) as response:
+                if response.status == 304:
+                    if self._payload is None:
+                        raise GeoBoxDataError(
+                            "GeoBox-Antwort 304 ohne Cache"
+                        )
+                    return parse_geobox_brandis(self._payload)
+                response.raise_for_status()
+                payload = await response.json(content_type=None)
+                etag = response.headers.get("ETag")
+            parsed = parse_geobox_brandis(payload)
+            self._payload = payload
+            self._etag = etag
+            return parsed
+        except (
+            ClientError,
+            TimeoutError,
+            GeoBoxDataError,
+            ValueError,
+        ) as err:
+            raise UpdateFailed(
+                f"GeoBox-Station Brandis konnte nicht geladen werden: {err}"
+            ) from err

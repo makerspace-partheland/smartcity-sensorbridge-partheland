@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
 
-from .config_service import ConfigService
-from .coordinator import SensorBridgeCoordinator
+if TYPE_CHECKING:
+    from .config_service import ConfigService
+    from .coordinator import SensorBridgeCoordinator
+
+
+def entry_settings(entry: ConfigEntry) -> dict[str, Any]:
+    """Liest die Auswahl aus den Optionen oder aus einem älteren Eintrag."""
+    return {**entry.data, **entry.options}
 
 
 @dataclass(slots=True)

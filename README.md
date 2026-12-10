@@ -39,13 +39,13 @@ Die SensorBridge liest Daten von senseBox:home-Stationen und LoRaWAN-Sensoren au
 
 ## Manuelle Installation
 
-1. Lade die Dateien herunter
-2. Kopiere den Ordner `custom_components/sensorbridge_partheland/` in deine Home-Assistant-Installation
-3. Starte Home Assistant neu
+1. Lade auf der [Release-Seite](https://github.com/makerspace-partheland/smartcity-sensorbridge-partheland/releases) das Archiv **Source code (zip)** der gewünschten Version herunter und entpacke es.
+2. Öffne das Home-Assistant-Konfigurationsverzeichnis, in dem sich `configuration.yaml` befindet. Kopiere den Ordner `sensorbridge_partheland` aus dem Archiv in das Unterverzeichnis `custom_components`. Lege dieses bei Bedarf an. Anschließend befindet sich die Datei `manifest.json` unter `custom_components/sensorbridge_partheland/manifest.json`.
+3. Starte Home Assistant neu. Öffne **Einstellungen** → **Geräte & Dienste** → **Integration hinzufügen** und wähle **SmartCity SensorBridge Partheland**.
 
 ## Nach der Installation
 
-Die Standardeinstellungen reichen für den Start. Home Assistant lädt die verfügbaren Sensoren und legt die passenden Geräte und Entitäten an.
+DWD und GeoBox sind optionale Zusatzquellen. Für die Einrichtung wählst du mindestens eine Messstelle oder einen Median aus dem SmartCity-Netz Partheland aus.
 
 ## Wenn keine Daten ankommen
 
@@ -61,6 +61,20 @@ Melde das Problem über GitHub Issues oder über den Kontakt unten.
 - Über die Geräte-Ansicht: **Einstellungen** → **Geräte & Dienste** → **Geräte** → Gerät öffnen → **⋯** → **Gerät löschen**. Zugehörige Entitäten werden mit entfernt.
 - Über die Integrations-Optionen: Integration öffnen → **Optionen** → Gerät oder Median-Entity abwählen → **Speichern**. Beim anschließenden Reload bereinigt die Integration nicht mehr ausgewählte Entitäten und Geräte aus den Registern.
 
+## SensorBridge vollständig entfernen
+
+### Nach einer Marketplace-Installation
+
+1. Gehe unter **Einstellungen** → **Marketplace** auf die Seite **SmartCity SensorBridge Partheland** und wähle **⋯** → **Deinstallieren**.
+2. Ist der Integrationseintrag noch vorhanden, bestätige **Löschen und deinstallieren**. Home Assistant entfernt den Eintrag samt zugehöriger Geräte und Entitäten. Der Marketplace löscht die installierten Dateien.
+3. Starte Home Assistant neu, sofern du dazu aufgefordert wirst.
+
+### Nach einer manuellen Installation
+
+1. Gehe unter **Einstellungen** → **Geräte & Dienste** auf die Integration **SmartCity SensorBridge Partheland**. Wähle beim Integrationseintrag **⋯** → **Löschen** und bestätige die Entfernung.
+2. Öffne das Konfigurationsverzeichnis, in dem `configuration.yaml` liegt. Lösche dort ausschließlich den Ordner `custom_components/sensorbridge_partheland/`.
+3. Starte Home Assistant neu.
+
 ## Debug-Logs einschalten
 
 Füge diese Einstellung zu deiner `configuration.yaml` hinzu:
@@ -69,6 +83,14 @@ Füge diese Einstellung zu deiner `configuration.yaml` hinzu:
 logger:
   custom_components.sensorbridge_partheland: debug
 ```
+
+## Übersetzungen prüfen
+
+Öffne in Home Assistant [Einstellungen → Werkzeuge → Aktionen](https://my.home-assistant.io/redirect/tools_actions/), wähle die gewünschte Aktion und führe sie aus. Alle drei Aktionen kommen ohne Ziel und ohne Eingabefelder aus. Die Ergebnisse stehen im Home-Assistant-Protokoll, wenn für `custom_components.sensorbridge_partheland` die Protokollstufe `info` oder `debug` eingestellt ist.
+
+- `sensorbridge_partheland.debug_translations` benötigt einen geladenen SensorBridge-Eintrag. Die Aktion protokolliert die für die eingestellte Sprache geladenen Übersetzungen. Für jeden registrierten SensorBridge-Sensor zeigt sie den übersetzten Namen oder eine Warnung, falls der Name fehlt.
+- `sensorbridge_partheland.test_translations` prüft die Namen aller registrierten SensorBridge-Sensoren in der eingestellten Sprache. Dafür muss mindestens ein Sensor registriert sein. Die Prüfung funktioniert auch bei entladenem Eintrag. Gefundene Namen stehen im Protokoll. Fehlen Namen, nennt die Fehlermeldung die betroffenen Entitäten.
+- `sensorbridge_partheland.debug_translation_file` funktioniert auch ohne SensorBridge-Eintrag. Die Aktion prüft die mitgelieferte deutsche Datei `de.json` und protokolliert ihren Inhalt sowie die Übersetzungsschlüssel der Sensoren. Fehlt die Datei oder ist ihr Inhalt ungültig, meldet die Aktion einen Fehler.
 
 ## Updates
 

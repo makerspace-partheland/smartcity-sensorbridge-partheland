@@ -370,9 +370,20 @@ class ConfigService(ConfigServiceProtocol):
             else {}
         )
         stored_sensors = stored.get("sensors", [])
-        if not merged.get("sensors") and isinstance(stored_sensors, list):
-            merged["sensors"] = list(stored_sensors)
-            merged["sensor_metadata"] = dict(stored.get("sensor_metadata", {}))
+        if isinstance(stored_sensors, list) and stored_sensors:
+            merged["sensors"] = list(
+                dict.fromkeys(
+                    sensor
+                    for sensor in [*(merged.get("sensors") or []), *stored_sensors]
+                    if isinstance(sensor, str) and sensor
+                )
+            )
+            stored_metadata = stored.get("sensor_metadata")
+            live_metadata = merged.get("sensor_metadata")
+            merged["sensor_metadata"] = {
+                **(stored_metadata if isinstance(stored_metadata, dict) else {}),
+                **(live_metadata if isinstance(live_metadata, dict) else {}),
+            }
         return merged
     
     async def get_median_by_id(self, median_id: str) -> Optional[Dict[str, Any]]:

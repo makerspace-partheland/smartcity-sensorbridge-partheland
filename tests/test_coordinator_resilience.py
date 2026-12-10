@@ -22,7 +22,7 @@ from custom_components.sensorbridge_partheland.const import (
 from custom_components.sensorbridge_partheland.coordinator import (
     SensorBridgeCoordinator,
 )
-from custom_components.sensorbridge_partheland.mqtt_service import MQTTService
+from custom_components.sensorbridge_partheland.mqtt_service import MQTTConnectionError, MQTTService
 
 
 class UnhashableReasonCode:
@@ -44,6 +44,12 @@ class RecoveringMQTTService:
         self.connection_attempts += 1
         self._connected = self.connection_attempts >= 2
         return self._connected
+
+    async def async_verify_subscriptions(self, expected_topics):
+        if not await self.connect():
+            raise MQTTConnectionError("MQTT nicht verbunden")
+        await self.restore_subscriptions()
+        assert set(expected_topics) == self.active_subscriptions
 
     async def disconnect(self) -> None:
         self._connected = False
@@ -74,11 +80,23 @@ class RecoveringMQTTService:
 
 
 class ConnectingMQTTService(RecoveringMQTTService):
+    def __init__(self):
+        super().__init__()
+        self.attempting = asyncio.Event()
+        self.confirmed = asyncio.Event()
+
+    async def async_verify_subscriptions(self, expected_topics):
+        await self.connect()
+        self.attempting.set()
+        await self.confirmed.wait()
+        assert set(expected_topics) == self.active_subscriptions
+
     async def connect(self) -> bool:
         self.connection_attempts += 1
         return True
 
     def finish_connection(self) -> None:
+        self.confirmed.set()
         self._connected = True
         self.active_subscriptions = set(self.callbacks)
 
@@ -204,8 +222,11 @@ async def test_initial_mqtt_connection_pending_recovers_without_error(hass, capl
         logger="custom_components.sensorbridge_partheland.coordinator",
     )
 
-    await coordinator.async_start()
-
+    start = asyncio.create_task(coordinator.async_start())
+    await asyncio.wait_for(mqtt_service.attempting.wait(), timeout=1)
+    assert not start.done()
+    mqtt_service.finish_connection()
+    await asyncio.wait_for(start, timeout=1)
     assert coordinator.last_update_success is True
     assert mqtt_service.connection_attempts == 1
     assert mqtt_service.callbacks == {"topic/a": coordinator._mqtt_message_wrapper}
@@ -218,7 +239,6 @@ async def test_initial_mqtt_connection_pending_recovers_without_error(hass, capl
     remove_listener = coordinator.async_add_listener(
         lambda: updates.append(coordinator.last_update_success)
     )
-    mqtt_service.finish_connection()
     hass.bus.async_fire(
         EVENT_MQTT_CONNECTED,
         {"entry_id": entry.entry_id},
@@ -512,7 +532,7 @@ async def test_unexpected_mqtt_start_error_propagates(hass):
         disconnect=AsyncMock(),
         subscribe=AsyncMock(),
         unsubscribe=AsyncMock(),
-        restore_subscriptions=AsyncMock(
+        async_verify_subscriptions=AsyncMock(
             side_effect=RuntimeError("subscription bug")
         ),
         is_connected=True,

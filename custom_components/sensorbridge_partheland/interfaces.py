@@ -74,6 +74,10 @@ class MQTTServiceProtocol(Protocol):
         """Verbindet zum MQTT-Broker."""
         ...
     
+    async def async_verify_subscriptions(self, expected_topics: list[str]) -> None:
+        """Prüft die Verbindung und die Bestätigung aller geforderten Topics."""
+        ...
+
     async def disconnect(self) -> None:
         """Trennt die MQTT-Verbindung."""
         ...
@@ -143,8 +147,8 @@ class EntityFactoryProtocol(Protocol):
 class CoordinatorProtocol(Protocol):
     """Protocol für Coordinator Interface."""
     
-    async def async_start(self) -> None:
-        """Startet den Coordinator ohne den Config Entry zu blockieren."""
+    async def async_start(self) -> bool:
+        """Meldet, ob die MQTT-Verbindungsprüfung beim Start erfolgreich war."""
         ...
     
     async def async_shutdown(self) -> None:

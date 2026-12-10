@@ -5,6 +5,8 @@ HA 2025 Compliant - Sensor-Entity-Implementierung
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta
 import logging
 import time
 from typing import Any, Dict, Optional, override
@@ -14,16 +16,21 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import slugify
 
+from .api_client import DeviceCatalogError
 from .const import (
+    CONF_DEVICE_METADATA,
+    CONF_SELECTED_DEVICES,
     DOMAIN,
     DWD_POLLEN_SOURCE,
     DWD_PRECIPITATION_STATIONS,
@@ -32,10 +39,11 @@ from .const import (
 )
 from .coordinator import SensorBridgeCoordinator
 from .interfaces import ConfigServiceProtocol
-from .runtime import SensorBridgeConfigEntry
+from .runtime import SensorBridgeConfigEntry, entry_settings
 from .translation_helper import sensor_translation_key
 
 _LOGGER = logging.getLogger(__name__)
+_CATALOG_REFRESH_INTERVAL = timedelta(minutes=15)
 
 
 async def async_setup_entry(
@@ -46,12 +54,14 @@ async def async_setup_entry(
     """Set up SensorBridge sensors from a config entry."""
     _LOGGER.debug("Setting up SensorBridge sensors")
 
-    coordinator = entry.runtime_data.coordinator
-    config_service = entry.runtime_data.config_service
+    runtime = entry.runtime_data
+    coordinator = runtime.coordinator
+    config_service = runtime.config_service
 
     entities = []
 
-    selected_devices = entry.data.get("selected_devices", [])
+    settings = entry_settings(entry)
+    selected_devices = tuple(settings.get(CONF_SELECTED_DEVICES, []))
     for device_id in selected_devices:
         try:
             device_entities = await create_device_entities(
@@ -65,7 +75,7 @@ async def async_setup_entry(
                 err,
             )
 
-    selected_median_entities = entry.data.get(
+    selected_median_entities = settings.get(
         "selected_median_entities", []
     )
     for median_id in selected_median_entities:
@@ -121,6 +131,103 @@ async def async_setup_entry(
 
     _LOGGER.info("Created %d sensor entities", len(entities))
     async_add_entities(entities)
+
+    if not selected_devices:
+        return
+
+    added_ids = {
+        entity.unique_id for entity in entities if isinstance(entity, SensorEntity)
+    }
+    catalog_task: asyncio.Task[None] | None = None
+
+    def _active_selection() -> list[str]:
+        current = set(entry_settings(entry).get(CONF_SELECTED_DEVICES, []))
+        return [device_id for device_id in selected_devices if device_id in current]
+
+    def _platform_active() -> bool:
+        return (
+            entry.state is ConfigEntryState.LOADED
+            and getattr(entry, "runtime_data", None) is runtime
+        )
+
+    async def _async_refresh_sensors() -> None:
+        if not (active_devices := _active_selection()):
+            return
+        # Messfelder des letzten Stands bleiben bei lückenhaften Antworten erhalten.
+        await config_service.snapshot_devices(active_devices)
+        if not _platform_active():
+            return
+        try:
+            await config_service.async_get_catalog(force_refresh=True)
+        except DeviceCatalogError as err:
+            _LOGGER.debug("Messquellenkatalog konnte nicht aktualisiert werden: %s", err)
+            return
+
+        if not _platform_active():
+            return
+        metadata = await config_service.snapshot_devices(_active_selection())
+        discovered_devices = {}
+        for device_id in metadata:
+            if not _platform_active():
+                return
+            if device_id not in _active_selection():
+                continue
+            new_entities: dict[str, SensorBridgeSensor] = {}
+            for entity in await create_device_entities(
+                coordinator, device_id, config_service
+            ):
+                unique_id = entity.unique_id
+                if unique_id is not None and unique_id not in added_ids:
+                    new_entities.setdefault(unique_id, entity)
+            if not _platform_active():
+                return
+            if new_entities and device_id in _active_selection():
+                async_add_entities(list(new_entities.values()))
+                added_ids.update(new_entities)
+                discovered_devices[device_id] = metadata[device_id]
+
+        if discovered_devices:
+            saved = entry.data.get(CONF_DEVICE_METADATA)
+            hass.config_entries.async_update_entry(
+                entry,
+                data={
+                    **entry.data,
+                    CONF_DEVICE_METADATA: {
+                        **(saved if isinstance(saved, dict) else {}),
+                        **{
+                            device_id: discovered_devices[device_id]
+                            for device_id in _active_selection()
+                            if device_id in discovered_devices
+                        },
+                    },
+                },
+            )
+
+    @callback
+    def _async_schedule_catalog_refresh(_now: datetime) -> None:
+        nonlocal catalog_task
+        if _platform_active() and (catalog_task is None or catalog_task.done()):
+            catalog_task = entry.async_create_background_task(
+                hass,
+                _async_refresh_sensors(),
+                "SensorBridge-Messquellenkatalog aktualisieren",
+                eager_start=False,
+            )
+
+    cancel_interval = async_track_time_interval(
+        hass,
+        _async_schedule_catalog_refresh,
+        _CATALOG_REFRESH_INTERVAL,
+        cancel_on_shutdown=True,
+    )
+
+    @callback
+    def _async_stop_catalog_refresh() -> None:
+        cancel_interval()
+        if catalog_task is not None:
+            catalog_task.cancel()
+
+    entry.async_on_unload(_async_stop_catalog_refresh)
 
 
 async def create_device_entities(
@@ -345,6 +452,8 @@ async def _resolve_sensor_unique_id(
 
 class SensorBridgeSensor(SensorEntity):
     """SensorBridge Sensor Entity."""
+
+    _attr_should_poll = False
 
     def __init__(
         self,
@@ -728,7 +837,8 @@ class SensorBridgeSensor(SensorEntity):
         if not self.coordinator.last_update_success:
             return False
         try:
-            if not self.coordinator.mqtt_service.is_connected:
+            mqtt = self.coordinator.mqtt_service
+            if not mqtt.is_connected or not mqtt.subscriptions_ready:
                 return False
         except Exception:
             # Fallback auf Coordinator-State

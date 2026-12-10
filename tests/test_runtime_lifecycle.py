@@ -103,13 +103,11 @@ async def test_supplemental_setup_failure_is_isolated(hass, mocker):
     runtime = _runtime(coordinator)
     _prepare_setup(hass, mocker, [runtime])
     mocker.patch(
-        "custom_components.sensorbridge_partheland.pollen."
-        "DwdPollenCoordinator",
+        "custom_components.sensorbridge_partheland.coordinator.DwdPollenCoordinator",
         return_value=pollen_coordinator,
     )
     mocker.patch(
-        "custom_components.sensorbridge_partheland.precipitation."
-        "DwdPrecipitationCoordinator",
+        "custom_components.sensorbridge_partheland.coordinator.DwdPrecipitationCoordinator",
         return_value=precipitation_coordinator,
     )
     entry = MockConfigEntry(
@@ -157,20 +155,17 @@ async def test_each_supplemental_start_failure_is_isolated(
     runtime = _runtime(coordinator)
     forward_entry_setups = _prepare_setup(hass, mocker, [runtime])
     mocker.patch(
-        "custom_components.sensorbridge_partheland.pollen."
-        "DwdPollenCoordinator",
+        "custom_components.sensorbridge_partheland.coordinator.DwdPollenCoordinator",
         return_value=source_coordinators[DWD_POLLEN_SOURCE],
     )
     mocker.patch(
-        "custom_components.sensorbridge_partheland.precipitation."
-        "DwdPrecipitationCoordinator",
+        "custom_components.sensorbridge_partheland.coordinator.DwdPrecipitationCoordinator",
         side_effect=lambda _hass, _entry, station_id: source_coordinators[
             DWD_PRECIPITATION_STATIONS[station_id]["source"]
         ],
     )
     mocker.patch(
-        "custom_components.sensorbridge_partheland.geobox."
-        "GeoBoxBrandisCoordinator",
+        "custom_components.sensorbridge_partheland.coordinator.GeoBoxBrandisCoordinator",
         return_value=source_coordinators[GEOBOX_BRANDIS_SOURCE],
     )
     entry = MockConfigEntry(
@@ -272,8 +267,7 @@ async def test_platform_setup_failure_rolls_back_complete_runtime(hass, mocker):
         return_value=True,
     )
     mocker.patch(
-        "custom_components.sensorbridge_partheland.pollen."
-        "DwdPollenCoordinator",
+        "custom_components.sensorbridge_partheland.coordinator.DwdPollenCoordinator",
         return_value=pollen_coordinator,
     )
     entry = MockConfigEntry(

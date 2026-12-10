@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from freezegun import freeze_time
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -20,8 +21,8 @@ from custom_components.sensorbridge_partheland.const import (
     GEOBOX_BRANDIS_DEVICE_ID,
     GEOBOX_BRANDIS_SOURCE,
 )
+from custom_components.sensorbridge_partheland.coordinator import GeoBoxBrandisCoordinator
 from custom_components.sensorbridge_partheland.geobox import (
-    GeoBoxBrandisCoordinator,
     GeoBoxDataError,
     create_geobox_entities,
     parse_geobox_brandis,
@@ -182,7 +183,7 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
 
     class _Session:
         def __init__(self):
-            self.responses = iter((_Response(200), _Response(304)))
+            self.responses = iter((_Response(200), _Response(304), _Response(304)))
             self.headers = []
 
         def get(self, *args, **kwargs):
@@ -191,31 +192,29 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
 
     session = _Session()
     mocker.patch(
-        "custom_components.sensorbridge_partheland.geobox."
+        "custom_components.sensorbridge_partheland.coordinator."
         "async_get_clientsession",
         return_value=session,
-    )
-    parse_mock = mocker.patch(
-        "custom_components.sensorbridge_partheland.geobox."
-        "parse_geobox_brandis",
-        side_effect=(
-            {"values": {"air_temperature": 15.4}},
-            {"values": {"air_temperature": 15.4}},
-        ),
     )
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     coordinator = GeoBoxBrandisCoordinator(hass, entry)
 
-    assert await coordinator._async_update_data() == {
-        "values": {"air_temperature": 15.4}
-    }
-    assert await coordinator._async_update_data() == {
-        "values": {"air_temperature": 15.4}
-    }
-    assert session.headers == [{}, {"If-None-Match": '"brandis-test"'}]
-    assert parse_mock.call_count == 2
-    assert parse_mock.call_args_list[1].args == (_payload(),)
+    assert coordinator.update_interval == timedelta(minutes=15)
+    with freeze_time("2026-07-23T12:10:00+00:00", real_asyncio=True):
+        data = await coordinator._async_update_data()
+        assert data["values"]["air_temperature"] == 15.4
+        assert await coordinator._async_update_data() == data
+
+    with freeze_time("2026-07-23T15:01:00+00:00", real_asyncio=True):
+        with pytest.raises(UpdateFailed, match="veraltet"):
+            await coordinator._async_update_data()
+
+    assert session.headers == [
+        {},
+        {"If-None-Match": '"brandis-test"'},
+        {"If-None-Match": '"brandis-test"'},
+    ]
 
 
 async def test_geobox_coordinator_rejects_not_modified_without_cache(
@@ -236,7 +235,7 @@ async def test_geobox_coordinator_rejects_not_modified_without_cache(
             return _Response()
 
     mocker.patch(
-        "custom_components.sensorbridge_partheland.geobox."
+        "custom_components.sensorbridge_partheland.coordinator."
         "async_get_clientsession",
         return_value=_Session(),
     )
@@ -281,7 +280,7 @@ async def test_removing_geobox_device_disables_and_stops_only_source(hass):
 
     assert await async_remove_config_entry_device(hass, entry, device) is True
 
-    assert entry.data[CONF_INCLUDE_GEOBOX_BRANDIS] is False
+    assert entry.options[CONF_INCLUDE_GEOBOX_BRANDIS] is False
     coordinator.async_shutdown.assert_awaited_once_with()
     other_coordinator.async_shutdown.assert_not_awaited()
     assert (

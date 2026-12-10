@@ -26,6 +26,16 @@ def sensor_translation_key(sensor_name: str) -> str:
     return f"legacy_{legacy_name or 'sensor'}"
 
 
+def sensor_names_from_translations(translations: dict[str, str]) -> dict[str, str]:
+    """Liest die Sensornamen aus den Übersetzungsschlüsseln von Home Assistant."""
+    prefix = f"component.{DOMAIN}.entity.sensor."
+    return {
+        key.removeprefix(prefix).removesuffix(".name"): name
+        for key, name in translations.items()
+        if key.startswith(prefix) and key.endswith(".name")
+    }
+
+
 class TranslationHelper:
     """HA 2025 Translation Helper für native Übersetzungsfunktionen."""
     
@@ -135,10 +145,8 @@ class TranslationHelper:
             state_translations = await self.get_state_text()
             debug_info["state_translations"] = state_translations
             
-            # Spezifische Sensor-Namen extrahieren
-            sensor_names = entity_translations.get("sensor_names", {})
-            debug_info["sensor_names"] = sensor_names
-            
+            debug_info["sensor_names"] = sensor_names_from_translations(entity_translations)
+
             _LOGGER.info("Translation Debug Info: %s", debug_info)
             return debug_info
             

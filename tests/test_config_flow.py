@@ -1,11 +1,22 @@
+import asyncio
+from collections import deque
+from contextlib import suppress
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import paho.mqtt.client as paho
 import pytest
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.setup import async_setup_component
 
-from custom_components.sensorbridge_partheland.api_client import DeviceCatalogError
+from custom_components.sensorbridge_partheland.api_client import (
+    DeviceCatalogClient,
+    DeviceCatalogError,
+)
 from custom_components.sensorbridge_partheland.config_flow import _option_label
+from custom_components.sensorbridge_partheland.config_service import ConfigService
 from custom_components.sensorbridge_partheland.const import (
     CONF_DEVICE_METADATA,
     CONF_INCLUDE_DWD_POLLEN,
@@ -154,6 +165,8 @@ def mock_config_service(mocker):
     service.snapshot_devices.side_effect = lambda device_ids: {
         device_id: metadata[device_id] for device_id in device_ids
     }
+    service.get_device_by_id.side_effect = metadata.get
+    service.get_mqtt_config.return_value = {"broker_url": "wss://mqtt.example.invalid/mqtt"}
     service.register_entry_data = mocker.Mock()
     service.get_device_categories.return_value = {"sensebox": "SenseBox"}
     service.get_ui_text.return_value = {
@@ -165,6 +178,7 @@ def mock_config_service(mocker):
             "id": "median_Naunhof",
             "name": "Median Naunhof",
             "sensors": ["temperature", "humidity", "pm25"],
+            "topic_pattern": "senseBox:home/median/Naunhof",
         }
     ]
 
@@ -178,12 +192,6 @@ def mock_integration_setup(mocker, mock_config_service):
     # Mock async_setup_entry um echte Coordinator-Erstellung zu verhindern
     mocker.patch(
         "custom_components.sensorbridge_partheland.async_setup_entry",
-        new=mocker.AsyncMock(return_value=True),
-    )
-
-    # Fallback-Schutz: echte MQTT-Socketverbindung im Testlauf unterbinden
-    mocker.patch(
-        "custom_components.sensorbridge_partheland.mqtt_service.MQTTService.connect",
         new=mocker.AsyncMock(return_value=True),
     )
 
@@ -234,8 +242,15 @@ def mock_integration_setup(mocker, mock_config_service):
         hass.data[DOMAIN]["translation_helper"] = translation_helper
 
     # Mock direkt in hass.data
-    def setup_mock_integration(hass):
+    def setup_mock_integration(
+        hass, *, mock_mqtt_probe=True, mock_config_service_factory=True
+    ):
         mock_hass_data(hass)
+        if mock_mqtt_probe:
+            mocker.patch(
+                "custom_components.sensorbridge_partheland.config_flow.MQTTService",
+                autospec=True,
+            )
 
         # Verhindert das automatische echte Setup nach async_create_entry.
         mocker.patch.object(
@@ -249,21 +264,200 @@ def mock_integration_setup(mocker, mock_config_service):
             new=mocker.AsyncMock(return_value=True),
         )
 
-        # Mock die _async_initialize_config_service Methoden als AsyncMock
-        async def mock_init_service(self):
-            self.config_service = mock_config_service
-
-        mocker.patch(
-            "custom_components.sensorbridge_partheland.config_flow.ConfigFlow._async_initialize_config_service",
-            new=mock_init_service,
-        )
-
-        mocker.patch(
-            "custom_components.sensorbridge_partheland.config_flow.OptionsFlowHandler._async_initialize_config_service",
-            new=mock_init_service,
-        )
+        if mock_config_service_factory:
+            mocker.patch(
+                "custom_components.sensorbridge_partheland.config_flow.ConfigService",
+                return_value=mock_config_service,
+            )
 
     return setup_mock_integration
+
+
+@pytest.fixture
+def mqtt_broker(hass, mocker):
+    requests = asyncio.Queue()
+    connect_results = deque()
+    clients = []
+
+    def create_client(**settings):
+        client = mocker.Mock()
+        client.connect.return_value = (
+            connect_results.popleft() if connect_results else paho.MQTT_ERR_SUCCESS
+        )
+        client._thread.is_alive.return_value = True
+        client.loop_start.side_effect = lambda: client.on_connect(client, None, {}, 0)
+
+        def subscribe(topic, *args, **kwargs):
+            mid = client.subscribe.call_count
+            hass.loop.call_soon_threadsafe(requests.put_nowait, (client, topic, mid))
+            return paho.MQTT_ERR_SUCCESS, mid
+
+        client.subscribe.side_effect = subscribe
+        clients.append((client, settings["client_id"]))
+        return client
+
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.mqtt_service.mqtt.Client",
+        side_effect=create_client,
+    )
+    return SimpleNamespace(
+        requests=requests, connect_results=connect_results, clients=clients
+    )
+
+
+async def _select_sources_for_mqtt_probe(hass):
+    flow = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    flow_id = flow["flow_id"]
+    await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "all_devices"}
+    )
+    await hass.config_entries.flow.async_configure(
+        flow_id,
+        {"stations": ["Naunhof_Nr1"], CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"]},
+    )
+    return flow_id
+
+
+async def _finish_after_broker_acknowledgements(
+    hass, flow_id, mqtt_broker, *, disconnect_error=None
+):
+    finish = asyncio.create_task(
+        hass.config_entries.flow.async_configure(flow_id, {"next_step_id": "finish"})
+    )
+    try:
+        for expected_topic in ("senseBox:home/Naunhof_Nr1", "senseBox:home/median/Naunhof"):
+            client, topic, mid = await asyncio.wait_for(mqtt_broker.requests.get(), timeout=5)
+            assert topic == expected_topic
+            assert not finish.done()
+            assert not hass.config_entries.async_entries(DOMAIN)
+            if disconnect_error is not None:
+                client.disconnect.side_effect = disconnect_error
+            client.on_subscribe(client, None, mid, [0])
+        return await asyncio.wait_for(finish, timeout=5)
+    finally:
+        if not finish.done():
+            finish.cancel()
+            with suppress(asyncio.CancelledError):
+                await finish
+
+
+async def test_mqtt_probe_accepts_a_station_without_a_measurement(
+    hass, mock_integration_setup, mqtt_broker
+):
+    mock_integration_setup(hass, mock_mqtt_probe=False)
+    flow_id = await _select_sources_for_mqtt_probe(hass)
+    result = await _finish_after_broker_acknowledgements(hass, flow_id, mqtt_broker)
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id is None
+    (entry,) = hass.config_entries.async_entries(DOMAIN)
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    ((client, _),) = mqtt_broker.clients
+    client.disconnect.assert_called()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "failure"),
+    [
+        ("connection", "mqtt_connection_failed"),
+        ("subscription", "mqtt_subscription_failed"),
+        ("missing_topic", "mqtt_subscription_failed"),
+        ("disconnect", "mqtt_connection_failed"),
+    ],
+    ids=[
+        "mqtt_connection_failed",
+        "mqtt_subscription_failed",
+        "missing_topic",
+        "disconnect_failed",
+    ],
+)
+async def test_mqtt_probe_preserves_selection_and_allows_retry(
+    hass,
+    mock_integration_setup,
+    mock_config_service,
+    mqtt_broker,
+    scenario,
+    failure,
+    caplog,
+):
+    mock_integration_setup(hass, mock_mqtt_probe=False)
+    flow_id = await _select_sources_for_mqtt_probe(hass)
+    if scenario == "connection":
+        mqtt_broker.connect_results.append(paho.MQTT_ERR_NO_CONN)
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {"next_step_id": "finish"}
+        )
+    elif scenario == "subscription":
+        finish = asyncio.create_task(
+            hass.config_entries.flow.async_configure(flow_id, {"next_step_id": "finish"})
+        )
+        try:
+            client, _, mid = await asyncio.wait_for(mqtt_broker.requests.get(), timeout=5)
+            client.on_subscribe(client, None, mid, [128])
+            result = await asyncio.wait_for(finish, timeout=5)
+        finally:
+            if not finish.done():
+                finish.cancel()
+                with suppress(asyncio.CancelledError):
+                    await finish
+    elif scenario == "missing_topic":
+        lookup = mock_config_service.get_device_by_id.side_effect
+
+        def lookup_without_topic(device_id):
+            device = lookup(device_id)
+            if device_id == "Naunhof_Nr1":
+                return {key: value for key, value in device.items() if key != "topic_pattern"}
+            return device
+
+        mock_config_service.get_device_by_id.side_effect = lookup_without_topic
+        try:
+            result = await hass.config_entries.flow.async_configure(
+                flow_id, {"next_step_id": "finish"}
+            )
+        finally:
+            mock_config_service.get_device_by_id.side_effect = lookup
+        assert not mqtt_broker.clients
+    else:
+        with caplog.at_level(
+            "WARNING", logger="custom_components.sensorbridge_partheland.config_flow"
+        ):
+            result = await _finish_after_broker_acknowledgements(
+                hass, flow_id, mqtt_broker, disconnect_error=OSError("Trennung fehlgeschlagen")
+            )
+        assert "Die MQTT-Prüfverbindung konnte nicht vollständig getrennt werden" in caplog.text
+
+    assert result["type"] == FlowResultType.FORM
+    assert result["flow_id"] == flow_id
+    assert result["step_id"] == "device_selection"
+    assert result["errors"] == {"base": failure}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    defaults = {
+        key.schema: key.default()
+        for key in result["data_schema"].schema
+        if key.schema in {"stations", CONF_SELECTED_MEDIAN_ENTITIES}
+    }
+    assert defaults == {
+        "stations": ["Naunhof_Nr1"],
+        CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+    }
+    result = await hass.config_entries.flow.async_configure(flow_id, defaults)
+    assert result["type"] == FlowResultType.MENU
+    retry = await _finish_after_broker_acknowledgements(hass, flow_id, mqtt_broker)
+    assert retry["type"] == FlowResultType.CREATE_ENTRY
+    assert retry["result"].unique_id is None
+    (entry,) = hass.config_entries.async_entries(DOMAIN)
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    if scenario == "missing_topic":
+        ((successful_client, _),) = mqtt_broker.clients
+    else:
+        (failed_client, first_id), (successful_client, second_id) = mqtt_broker.clients
+        assert first_id != second_id
+        failed_client.disconnect.assert_called()
+    successful_client.disconnect.assert_called()
 
 
 async def test_user_flow_shows_selection_form(
@@ -288,6 +482,9 @@ async def test_user_flow_abort_if_already_configured(
 
     from pytest_homeassistant.common import MockConfigEntry
 
+    open_dialog = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
     entry = MockConfigEntry(
         domain=DOMAIN,
         title=NAME,
@@ -300,6 +497,11 @@ async def test_user_flow_abort_if_already_configured(
         DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
     assert result["type"] == FlowResultType.ABORT
+
+    refreshed = await hass.config_entries.flow.async_configure(open_dialog["flow_id"])
+    assert refreshed["type"] == FlowResultType.ABORT
+    assert refreshed["reason"] == "already_configured"
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
 
 
 async def test_user_flow_create_entry(
@@ -340,14 +542,16 @@ async def test_user_flow_create_entry(
         {"next_step_id": "finish"},
     )
     assert result4["type"] == FlowResultType.CREATE_ENTRY
+    assert result4["result"].unique_id is None
     assert result4["title"] == NAME
-    assert result4["data"][CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
-    assert result4["data"][CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    assert result4["options"][CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
+    assert result4["options"][CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    assert set(result4["data"]) == {CONF_DEVICE_METADATA}
     assert "Naunhof_Nr1" in result4["data"][CONF_DEVICE_METADATA]
-    assert result4["data"][CONF_INCLUDE_DWD_POLLEN] is False
-    assert result4["data"][CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] is False
-    assert result4["data"][CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN] is False
-    assert result4["data"][CONF_INCLUDE_GEOBOX_BRANDIS] is False
+    assert result4["options"][CONF_INCLUDE_DWD_POLLEN] is False
+    assert result4["options"][CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] is False
+    assert result4["options"][CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN] is False
+    assert result4["options"][CONF_INCLUDE_GEOBOX_BRANDIS] is False
 
 
 async def test_user_flow_adds_dwd_pollen_source(
@@ -390,8 +594,9 @@ async def test_user_flow_adds_dwd_pollen_source(
     )
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert result["data"][CONF_INCLUDE_DWD_POLLEN] is True
-    assert result["data"][CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
+    assert result["result"].unique_id is None
+    assert result["options"][CONF_INCLUDE_DWD_POLLEN] is True
+    assert result["options"][CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
 
 
 async def test_user_flow_requires_a_primary_measurement_source_for_pollen(
@@ -465,9 +670,9 @@ async def test_user_flow_adds_dwd_precipitation_sources(
         result["flow_id"], {"next_step_id": "finish"}
     )
 
-    assert result["data"][CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] is True
-    assert result["data"][CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN] is True
-    assert result["data"][CONF_INCLUDE_GEOBOX_BRANDIS] is True
+    assert result["options"][CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] is True
+    assert result["options"][CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN] is True
+    assert result["options"][CONF_INCLUDE_GEOBOX_BRANDIS] is True
 
 
 async def test_user_flow_accumulates_multiple_searches(
@@ -507,7 +712,8 @@ async def test_user_flow_accumulates_multiple_searches(
     )
 
     assert created["type"] == FlowResultType.CREATE_ENTRY
-    assert created["data"][CONF_SELECTED_DEVICES] == [
+    assert created["result"].unique_id is None
+    assert created["options"][CONF_SELECTED_DEVICES] == [
         "Naunhof_Nr1",
         "Naunhof_Nr2",
     ]
@@ -534,6 +740,33 @@ async def test_user_flow_reports_search_without_matches(
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "search"
     assert result["errors"] == {"base": "keine_treffer"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+    configure = hass.config_entries.flow.async_configure
+    flow_id = result["flow_id"]
+    # Eine leere Suche zeigt wieder alle Gruppen.
+    result = await configure(flow_id, {CONF_SEARCH_TERM: ""})
+    assert result["step_id"] == "device_selection"
+    assert {field.schema for field in result["data_schema"].schema} >= {
+        "stations", "water_level", "temperature_moisture", CONF_SELECTED_MEDIAN_ENTITIES,
+    }
+    await configure(flow_id, {"stations": ["Naunhof_Nr1"]})
+    menu = await configure(flow_id)
+    assert menu["step_id"] == "selection_menu"
+    assert menu["description_placeholders"]["device_count"] == "1"
+
+    await configure(flow_id, {"next_step_id": "search"})
+    await configure(flow_id, {CONF_SEARCH_TERM: "Nr 1"})
+    refreshed = await configure(flow_id)
+    assert refreshed["step_id"] == "device_selection"
+    stations = next(key for key in refreshed["data_schema"].schema if key.schema == "stations")
+    assert stations.default() == ["Naunhof_Nr1"]
+    await configure(flow_id, {"stations": ["Naunhof_Nr1"]})
+    result = await configure(flow_id, {"next_step_id": "finish"})
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    (entry,) = hass.config_entries.async_entries(DOMAIN)
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
+    assert entry.unique_id is None
 
 
 @pytest.mark.parametrize(
@@ -577,10 +810,11 @@ async def test_user_flow_searches_name_id_type_and_median(
     )
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert result["data"][CONF_SELECTED_DEVICES] == (
+    assert result["result"].unique_id is None
+    assert result["options"][CONF_SELECTED_DEVICES] == (
         [expected_device] if expected_device else []
     )
-    assert result["data"][CONF_SELECTED_MEDIAN_ENTITIES] == (
+    assert result["options"][CONF_SELECTED_MEDIAN_ENTITIES] == (
         [expected_median] if expected_median else []
     )
 
@@ -620,19 +854,19 @@ async def test_user_flow_selects_all_device_categories(
         result["flow_id"], {"next_step_id": "finish"}
     )
 
-    assert result["data"][CONF_SELECTED_DEVICES] == [
+    assert result["options"][CONF_SELECTED_DEVICES] == [
         "MOIST_001",
         "Naunhof_Nr1",
         "PEGEL_001",
         "TEMP_001",
     ]
     metadata = result["data"][CONF_DEVICE_METADATA]
-    assert set(metadata) == set(result["data"][CONF_SELECTED_DEVICES])
+    assert set(metadata) == set(result["options"][CONF_SELECTED_DEVICES])
     assert metadata["PEGEL_001"]["type"] == "WaterLevel"
     assert metadata["PEGEL_001"]["sensor_metadata"] == {"water_level": {"unit": "m"}}
     assert metadata["PEGEL_001"]["topic_pattern"] == "sensoren/PEGEL_001"
     mock_config_service.snapshot_devices.assert_awaited_once_with(
-        result["data"][CONF_SELECTED_DEVICES]
+        result["options"][CONF_SELECTED_DEVICES]
     )
 
 
@@ -686,8 +920,9 @@ def test_option_labels_wrap_ids_and_use_singular_sensor_text():
     assert label.replace("\u200b", "") == f"{item_id} (1 Sensor)"
 
 
+@pytest.mark.parametrize("selected_station", ["Naunhof_Nr1", "Naunhof_Nr2"])
 async def test_options_flow_sync_entry(
-    hass: HomeAssistant, mock_config_service, mock_integration_setup
+    hass: HomeAssistant, mock_config_service, mock_integration_setup, selected_station
 ):
     """Optionsflow startet synchron (kein Coroutine) und aktualisiert den Eintrag."""
     mock_integration_setup(hass)
@@ -698,8 +933,18 @@ async def test_options_flow_sync_entry(
         domain=DOMAIN,
         title=NAME,
         data={
+            CONF_SELECTED_DEVICES: ["Naunhof_Nr2"],
+            "other_data": "keep",
+        },
+        options={
             CONF_SELECTED_DEVICES: ["Naunhof_Nr1"],
             CONF_SELECTED_MEDIAN_ENTITIES: [],
+            CONF_INCLUDE_DWD_POLLEN: False,
+            CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS: False,
+            CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN: False,
+            CONF_INCLUDE_GEOBOX_BRANDIS: True,
+            CONF_DEVICE_METADATA: {"other_option": "keep"},
+            "other_option": "keep",
         },
         unique_id="test2_unique_id",
         entry_id="test2",
@@ -715,10 +960,10 @@ async def test_options_flow_sync_entry(
         {"next_step_id": "search"},
     )
     await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_SEARCH_TERM: "Nr 2"}
+        result["flow_id"], {CONF_SEARCH_TERM: f"Nr {selected_station[-1]}"}
     )
     result2 = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"stations": ["Naunhof_Nr2"]}
+        result["flow_id"], {"stations": [selected_station]}
     )
     assert result2["type"] == FlowResultType.MENU
 
@@ -726,11 +971,19 @@ async def test_options_flow_sync_entry(
         result["flow_id"], {"next_step_id": "finish"}
     )
     assert result3["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
 
     updated = hass.config_entries.async_get_entry(entry.entry_id)
-    assert updated.data[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1", "Naunhof_Nr2"]
-    assert updated.data[CONF_SELECTED_MEDIAN_ENTITIES] == []
-    assert set(updated.data[CONF_DEVICE_METADATA]) == {"Naunhof_Nr1", "Naunhof_Nr2"}
+    expected_stations = sorted({"Naunhof_Nr1", selected_station})
+    assert updated.options[CONF_SELECTED_DEVICES] == expected_stations
+    assert updated.options[CONF_SELECTED_MEDIAN_ENTITIES] == []
+    assert updated.options[CONF_INCLUDE_GEOBOX_BRANDIS] is True
+    assert updated.options[CONF_DEVICE_METADATA] == {"other_option": "keep"}
+    assert updated.options["other_option"] == "keep"
+    assert set(updated.data[CONF_DEVICE_METADATA]) == set(expected_stations)
+    assert updated.data["other_data"] == "keep"
+    assert CONF_SELECTED_DEVICES not in updated.data
+    hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
 
 
 async def test_options_flow_adds_pollen_without_changing_existing_selection(
@@ -778,9 +1031,9 @@ async def test_options_flow_adds_pollen_without_changing_existing_selection(
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     updated = hass.config_entries.async_get_entry(entry.entry_id)
-    assert updated.data[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
-    assert updated.data[CONF_SELECTED_MEDIAN_ENTITIES] == []
-    assert updated.data[CONF_INCLUDE_DWD_POLLEN] is True
+    assert updated.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
+    assert updated.options[CONF_SELECTED_MEDIAN_ENTITIES] == []
+    assert updated.options[CONF_INCLUDE_DWD_POLLEN] is True
 
 
 async def test_http_config_flow_happy_path(
@@ -828,6 +1081,41 @@ async def test_http_config_flow_happy_path(
         option["value"]
         for option in fields["water_level"]["selector"]["select"]["options"]
     } == {"PEGEL_001"}
+
+
+async def test_http_parallel_config_dialogs_can_only_create_one_entry(
+    hass: HomeAssistant, hass_client, mock_integration_setup
+):
+    mock_integration_setup(hass)
+    await async_setup_component(hass, "http", {})
+    await async_setup_component(hass, "config", {})
+    await hass.async_block_till_done()
+    client = await hass_client()
+    flow_url = "/api/config/config_entries/flow"
+    dialogs = []
+
+    for selected_device in ("Naunhof_Nr1", "Naunhof_Nr2"):
+        response = await client.post(
+            flow_url, json={"handler": DOMAIN, "show_advanced_options": False}
+        )
+        assert response.status == 200
+        dialog = f"{flow_url}/{(await response.json())['flow_id']}"
+        response = await client.post(dialog, json={"next_step_id": "all_devices"})
+        assert response.status == 200
+        response = await client.post(dialog, json={"stations": [selected_device]})
+        assert response.status == 200
+        assert (await response.json())["step_id"] == "selection_menu"
+        dialogs.append(dialog)
+
+    first = await client.post(dialogs[0], json={"next_step_id": "finish"})
+    assert first.status == 200
+    assert (await first.json())["type"] == FlowResultType.CREATE_ENTRY
+    second = await client.post(dialogs[1], json={"next_step_id": "finish"})
+    assert second.status == 404
+
+    (entry,) = hass.config_entries.async_entries(DOMAIN)
+    assert entry.unique_id is None
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
 
 
 async def test_http_config_flow_validation_no_selection(
@@ -944,10 +1232,11 @@ async def test_config_flow_device_validation(
         result["flow_id"], {"next_step_id": "finish"}
     )
     assert result_valid["type"] == FlowResultType.CREATE_ENTRY
+    assert result_valid["result"].unique_id is None
 
     # Verify the data contains our selections
-    assert result_valid["data"][CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
-    assert result_valid["data"][CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    assert result_valid["options"][CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
+    assert result_valid["options"][CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
 
 
 async def test_integration_services_interaction(
@@ -996,20 +1285,180 @@ async def test_integration_services_interaction(
     assert isinstance(test_data, dict)
 
 
-async def test_user_flow_reports_catalog_connection_error(
-    hass: HomeAssistant, mock_config_service, mock_integration_setup
-):
-    mock_integration_setup(hass)
-    mock_config_service.get_selection_candidates.side_effect = DeviceCatalogError(
-        "nicht erreichbar"
-    )
+def _recovered_station():
+    return {
+        "id": "test_recovered_station",
+        "name": "Wieder erreichbare Testmessstelle",
+        "type": "senseBox",
+        "api_type": "SenseBoxDevice",
+        "status": "online",
+        "last_seen": datetime.now(UTC).isoformat(),
+        "sensors": ["temperature"],
+        "topic_pattern": "senseBox:home/test_recovered_station",
+    }
 
-    result = await hass.config_entries.flow.async_init(
+
+async def _finish_recovered_station_setup(hass, flow_id, device_id):
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "all_devices"}
+    )
+    assert result["step_id"] == "device_selection"
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"stations": [device_id]}
+    )
+    assert result["step_id"] == "selection_menu"
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "finish"}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id is None
+    assert result["options"][CONF_SELECTED_DEVICES] == [device_id]
+    assert device_id in result["data"][CONF_DEVICE_METADATA]
+
+
+async def test_user_flow_can_restart_after_invalid_local_configuration(
+    hass, mocker, mock_integration_setup
+):
+    mock_integration_setup(hass, mock_config_service_factory=False)
+    station = _recovered_station()
+    request_catalog = mocker.patch.object(
+        DeviceCatalogClient, "async_get_devices", return_value=[station]
+    )
+    read_config = ConfigService._read_config_file
+    fail_once = True
+
+    def read_local_config(service):
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            return "{}"
+        return read_config(service)
+
+    mocker.patch.object(
+        ConfigService, "_read_config_file", autospec=True, side_effect=read_local_config
+    )
+    failed = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
+    assert failed["type"] == FlowResultType.ABORT
+    assert failed["reason"] == "no_devices_available"
+    assert not hass.config_entries.async_entries(DOMAIN)
+    request_catalog.assert_not_awaited()
 
-    assert result["type"] == FlowResultType.FORM
-    assert result["errors"] == {"base": "cannot_connect"}
+    retry = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert retry["type"] == FlowResultType.MENU
+    await _finish_recovered_station_setup(hass, retry["flow_id"], station["id"])
+    request_catalog.assert_awaited_once()
+
+
+async def test_user_flow_recovers_in_same_dialog_when_catalog_returns(
+    hass, mocker, mock_integration_setup
+):
+    mock_integration_setup(hass, mock_config_service_factory=False)
+    station = _recovered_station()
+    request_catalog = mocker.patch.object(
+        DeviceCatalogClient,
+        "async_get_devices",
+        side_effect=[
+            DeviceCatalogError("Katalog vorübergehend nicht erreichbar"),
+            DeviceCatalogError("Katalog weiterhin nicht erreichbar"),
+            [station],
+        ],
+    )
+    failed = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert failed["type"] == FlowResultType.MENU
+    assert failed["step_id"] == "catalog_unavailable"
+    assert failed["menu_options"] == ["retry_catalog", "all_devices"]
+    flow_id = failed["flow_id"]
+    request_catalog.assert_awaited_once()
+
+    retry = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "retry_catalog"}
+    )
+    assert retry["flow_id"] == flow_id
+    assert retry["step_id"] == "catalog_unavailable"
+    assert request_catalog.await_count == 2
+    assert not hass.config_entries.async_entries(DOMAIN)
+
+    recovered = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "retry_catalog"}
+    )
+    assert recovered["flow_id"] == flow_id
+    assert recovered["step_id"] == "user"
+    await _finish_recovered_station_setup(hass, flow_id, station["id"])
+    assert request_catalog.await_count == 3
+
+
+async def test_user_flow_can_select_local_median_during_catalog_outage(
+    hass, mocker, mock_integration_setup
+):
+    mock_integration_setup(hass, mock_config_service_factory=False)
+    request_catalog = mocker.patch.object(
+        DeviceCatalogClient, "async_get_devices", side_effect=DeviceCatalogError("offline")
+    )
+    flow = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    flow_id = flow["flow_id"]
+    assert flow["step_id"] == "catalog_unavailable"
+    configure = hass.config_entries.flow.async_configure
+    available = await configure(flow_id, {"next_step_id": "all_devices"})
+    assert {key.schema for key in available["data_schema"].schema} == {
+        CONF_SELECTED_MEDIAN_ENTITIES
+    }
+    await configure(flow_id, {CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"]})
+    result = await configure(flow_id, {"next_step_id": "finish"})
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id is None
+    assert result["result"].options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    assert not result["result"].options[CONF_SELECTED_DEVICES]
+    request_catalog.assert_awaited_once()
+
+
+async def test_user_flow_preserves_selection_after_snapshot_failure(
+    hass, mock_config_service, mock_integration_setup
+):
+    mock_integration_setup(hass)
+    flow_id = await _select_sources_for_mqtt_probe(hass)
+    snapshot_devices = mock_config_service.snapshot_devices
+    build_snapshot = snapshot_devices.side_effect
+    snapshot_devices.side_effect = [
+        DeviceCatalogError("Gerätemetadaten vorübergehend nicht verfügbar"),
+        build_snapshot(["Naunhof_Nr1"]),
+    ]
+
+    failed = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "finish"}
+    )
+    assert failed["step_id"] == "device_selection"
+    assert failed["errors"] == {"base": "cannot_connect"}
+    assert not hass.config_entries.async_entries(DOMAIN)
+    selected = {
+        "stations": ["Naunhof_Nr1"],
+        CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+    }
+    assert {
+        key.schema: key.default()
+        for key in failed["data_schema"].schema
+        if key.schema in selected
+    } == selected
+
+    result = await hass.config_entries.flow.async_configure(flow_id, selected)
+    assert result["step_id"] == "selection_menu"
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "finish"}
+    )
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id is None
+    (entry,) = hass.config_entries.async_entries(DOMAIN)
+    assert entry.options[CONF_SELECTED_DEVICES] == selected["stations"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == selected[CONF_SELECTED_MEDIAN_ENTITIES]
+    assert set(entry.data[CONF_DEVICE_METADATA]) == {"Naunhof_Nr1"}
+    assert snapshot_devices.await_count == 2
 
 
 async def test_options_flow_keeps_filtered_existing_device(
@@ -1068,8 +1517,8 @@ async def test_options_flow_keeps_filtered_existing_device(
     )
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert entry.data[CONF_SELECTED_DEVICES] == ["planned_existing"]
-    assert entry.data[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_removed"]
+    assert entry.options[CONF_SELECTED_DEVICES] == ["planned_existing"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_removed"]
     mock_config_service.get_selection_candidates.assert_awaited_with(
         ["planned_existing"]
     )
@@ -1147,13 +1596,9 @@ async def test_options_flow_existing_offline_uses_stored_sensor_counts(
     )
     real_config_service.get_median_entities = mocker.AsyncMock(return_value=[])
 
-    async def initialize_real_config_service(flow):
-        flow.config_service = real_config_service
-
     mocker.patch(
-        "custom_components.sensorbridge_partheland.config_flow."
-        "OptionsFlowHandler._async_initialize_config_service",
-        new=initialize_real_config_service,
+        "custom_components.sensorbridge_partheland.config_flow.ConfigService",
+        return_value=real_config_service,
     )
     hass.data[DOMAIN]["config_service"] = real_config_service
     entry = MockConfigEntry(
@@ -1208,7 +1653,7 @@ async def test_options_flow_existing_offline_uses_stored_sensor_counts(
     )
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert entry.data[CONF_SELECTED_DEVICES] == sorted(stored_metadata)
+    assert entry.options[CONF_SELECTED_DEVICES] == sorted(stored_metadata)
     for device_id in expected_sensors:
         assert entry.data[CONF_DEVICE_METADATA][device_id]["sensors"] == (
             expected_sensors[device_id]
@@ -1223,6 +1668,7 @@ async def test_options_flow_existing_offline_uses_stored_sensor_counts(
         assert real_config_service._entry_device_metadata[device_id]["sensors"] == (
             expected_sensors[device_id]
         )
+    await hass.async_block_till_done()
     hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
 
 
@@ -1260,8 +1706,8 @@ async def test_options_flow_removes_only_intentionally_deselected_device(
     )
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
-    assert entry.data[CONF_SELECTED_DEVICES] == ["Naunhof_Nr2"]
-    assert entry.data[CONF_SELECTED_MEDIAN_ENTITIES] == []
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr2"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == []
     assert set(entry.data[CONF_DEVICE_METADATA]) == {"Naunhof_Nr2"}
 
 
@@ -1273,8 +1719,6 @@ async def test_options_flow_api_failure_does_not_change_entry(
     from pytest_homeassistant.common import MockConfigEntry
 
     original_data = {
-        CONF_SELECTED_DEVICES: ["Naunhof_Nr1"],
-        CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
         CONF_DEVICE_METADATA: {
             "Naunhof_Nr1": {
                 "id": "Naunhof_Nr1",
@@ -1284,16 +1728,26 @@ async def test_options_flow_api_failure_does_not_change_entry(
             }
         },
     }
+    original_options = {
+        CONF_SELECTED_DEVICES: ["Naunhof_Nr1"],
+        CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+        CONF_INCLUDE_DWD_POLLEN: False,
+        CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS: False,
+        CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN: False,
+        CONF_INCLUDE_GEOBOX_BRANDIS: False,
+    }
     entry = MockConfigEntry(
         domain=DOMAIN,
         title=NAME,
         data=original_data,
+        options=original_options,
         entry_id="offline-options-entry",
     )
     entry.add_to_hass(hass)
     mock_config_service.get_selection_candidates.side_effect = DeviceCatalogError(
         "nicht erreichbar"
     )
+    mock_config_service.get_device_by_id.side_effect = None
     mock_config_service.get_device_by_id.return_value = original_data[
         CONF_DEVICE_METADATA
     ]["Naunhof_Nr1"]
@@ -1322,6 +1776,60 @@ async def test_options_flow_api_failure_does_not_change_entry(
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.data == original_data
+    assert entry.options == original_options
+    await hass.async_block_till_done()
+    hass.config_entries.async_reload.assert_not_awaited()
+
+
+async def test_options_flow_recovers_after_deselecting_every_source(
+    hass: HomeAssistant, mock_config_service, mock_integration_setup
+):
+    mock_integration_setup(hass)
+    from pytest_homeassistant.common import MockConfigEntry
+
+    original_data = {"other_data": "keep"}
+    original_options = {
+        CONF_SELECTED_DEVICES: ["Naunhof_Nr1"],
+        CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+        "other_option": "keep",
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN, title=NAME, data=original_data, options=original_options
+    )
+    entry.add_to_hass(hass)
+    options_flow = hass.config_entries.options
+
+    result = await options_flow.async_init(entry.entry_id)
+    flow_id = result["flow_id"]
+    await options_flow.async_configure(flow_id, {"next_step_id": "all_devices"})
+    result = await options_flow.async_configure(
+        flow_id, {"stations": [], CONF_SELECTED_MEDIAN_ENTITIES: []}
+    )
+    assert result["type"] == FlowResultType.MENU
+    result = await options_flow.async_configure(flow_id, {"next_step_id": "finish"})
+
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "device_selection"
+    assert result["errors"] == {"base": "mindestens_eine_auswahl"}
+    await hass.async_block_till_done()
+    assert entry.data == original_data
+    assert entry.options == original_options
+    mock_config_service.snapshot_devices.assert_not_awaited()
+    hass.config_entries.async_reload.assert_not_awaited()
+
+    result = await options_flow.async_configure(flow_id, {"stations": ["Naunhof_Nr2"]})
+    assert result["type"] == FlowResultType.MENU
+    result = await options_flow.async_configure(flow_id, {"next_step_id": "finish"})
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr2"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == []
+    assert entry.options["other_option"] == "keep"
+    assert set(entry.data[CONF_DEVICE_METADATA]) == {"Naunhof_Nr2"}
+    assert entry.data["other_data"] == "keep"
+    mock_config_service.snapshot_devices.assert_awaited_once_with(["Naunhof_Nr2"])
+    hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
 
 
 async def test_options_flow_snapshot_failure_does_not_update_or_reload(
@@ -1343,10 +1851,12 @@ async def test_options_flow_snapshot_failure_does_not_update_or_reload(
             }
         },
     }
+    original_options = {"other_option": "keep"}
     entry = MockConfigEntry(
         domain=DOMAIN,
         title=NAME,
         data=original_data,
+        options=original_options,
         entry_id="snapshot-error-entry",
     )
     entry.add_to_hass(hass)
@@ -1358,17 +1868,44 @@ async def test_options_flow_snapshot_failure_does_not_update_or_reload(
     await hass.config_entries.options.async_configure(
         result["flow_id"], {"stations": ["Naunhof_Nr1", "Naunhof_Nr2"]}
     )
-    mock_config_service.snapshot_devices.side_effect = DeviceCatalogError(
-        "nicht erreichbar"
-    )
+    snapshot_devices = mock_config_service.snapshot_devices
+    snapshot_source = snapshot_devices.side_effect
+    snapshot_devices.side_effect = DeviceCatalogError("nicht erreichbar")
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"next_step_id": "finish"}
     )
 
     assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "device_selection"
     assert result["errors"] == {"base": "cannot_connect"}
+    selection = next(
+        field.default()
+        for field in result["data_schema"].schema
+        if field.schema == "stations"
+    )
+    assert selection == ["Naunhof_Nr1", "Naunhof_Nr2"]
+    await hass.async_block_till_done()
     assert entry.data == original_data
+    assert entry.options == original_options
     hass.config_entries.async_reload.assert_not_awaited()
+
+    snapshot_devices.side_effect = snapshot_source
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"stations": selection}
+    )
+    assert result["type"] == FlowResultType.MENU
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "finish"}
+    )
+
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1", "Naunhof_Nr2"]
+    assert entry.options["other_option"] == "keep"
+    assert set(entry.data[CONF_DEVICE_METADATA]) == {"Naunhof_Nr1", "Naunhof_Nr2"}
+    assert entry.data[CONF_DEVICE_METADATA]["Naunhof_Nr2"]["sensors"] == ["temperature"]
+    assert snapshot_devices.await_count == 2
+    hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
 
 
 async def test_migration_snapshots_api_metadata_and_legacy_sensors(
@@ -1423,8 +1960,11 @@ async def test_migration_snapshots_api_metadata_and_legacy_sensors(
 
     assert loaded is True
     setup_entry.assert_awaited_once_with(hass, entry)
-    assert entry.version == 2
+    assert entry.version == 3
     assert entry.data[CONF_DEVICE_METADATA]["station"]["sensors"] == ["temperature"]
+    assert entry.options[CONF_SELECTED_DEVICES] == ["station"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == []
+    assert CONF_SELECTED_DEVICES not in entry.data
 
 
 async def test_migration_loads_existing_entry_without_api(hass: HomeAssistant, mocker):
@@ -1466,9 +2006,53 @@ async def test_migration_loads_existing_entry_without_api(hass: HomeAssistant, m
 
     assert loaded is True
     setup_entry.assert_awaited_once_with(hass, entry)
-    assert entry.version == 2
-    assert entry.data[CONF_SELECTED_DEVICES] == ["legacy_station"]
-    assert entry.data[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    assert entry.version == 3
+    assert entry.options[CONF_SELECTED_DEVICES] == ["legacy_station"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
     assert entry.data[CONF_DEVICE_METADATA]["legacy_station"]["sensors"] == [
         "temperature"
     ]
+
+
+async def test_migration_of_version_two_keeps_cached_metadata_and_existing_options(
+    hass: HomeAssistant, mocker
+):
+    from pytest_homeassistant.common import MockConfigEntry
+
+    metadata = {"station": {"id": "station", "sensors": ["temperature"]}}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=NAME,
+        version=2,
+        data={
+            CONF_DEVICE_METADATA: metadata,
+            CONF_SELECTED_DEVICES: ["station"],
+            CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+            CONF_INCLUDE_DWD_POLLEN: True,
+            "other_data": "keep",
+        },
+        options={CONF_INCLUDE_DWD_POLLEN: False, "other_option": "keep"},
+    )
+    entry.add_to_hass(hass)
+    request_catalog = mocker.patch(
+        "custom_components.sensorbridge_partheland.config_service.ConfigService.async_get_catalog",
+        new=mocker.AsyncMock(),
+    )
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.async_setup",
+        new=mocker.AsyncMock(return_value=True),
+    )
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.async_setup_entry",
+        new=mocker.AsyncMock(return_value=True),
+    )
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    assert entry.version == 3
+    assert entry.data == {CONF_DEVICE_METADATA: metadata, "other_data": "keep"}
+    assert entry.options[CONF_SELECTED_DEVICES] == ["station"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    assert entry.options[CONF_INCLUDE_DWD_POLLEN] is False
+    assert entry.options["other_option"] == "keep"
+    request_catalog.assert_not_awaited()

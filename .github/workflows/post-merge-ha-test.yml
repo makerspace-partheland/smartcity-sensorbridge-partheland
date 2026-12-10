@@ -175,6 +175,7 @@ jobs:
         if: steps.previous.outputs.passed != 'true' && github.event_name == 'pull_request'
         run: |
           flake8 . || echo "Lint-Warnungen gefunden (E/W werden derzeit nicht geblockt)"
+          python -m mypy
           python3 -B .github/scripts/test_dependency_snapshot.py
 
       - name: HA-Kompatibilität ${{ github.sha }}

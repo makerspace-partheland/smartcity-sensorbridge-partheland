@@ -5,32 +5,24 @@ from __future__ import annotations
 import csv
 from datetime import UTC, datetime, timedelta
 from io import BytesIO, TextIOWrapper
-import logging
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientError, ClientTimeout
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfPrecipitationDepth
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, DWD_PRECIPITATION_STATIONS
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .coordinator import DwdPrecipitationCoordinator
 
 _BERLIN = ZoneInfo("Europe/Berlin")
 _MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
@@ -179,69 +171,7 @@ def _is_contiguous(rows: list[tuple[datetime, float]]) -> bool:
     )
 
 
-class DwdPrecipitationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Lädt eine feste DWD-Niederschlagsstation unabhängig von MQTT."""
-
-    def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, station_id: str
-    ) -> None:
-        station = DWD_PRECIPITATION_STATIONS[station_id]
-        super().__init__(
-            hass,
-            _LOGGER,
-            name=f"DWD Niederschlag {station['name']}",
-            update_interval=timedelta(minutes=15),
-            config_entry=entry,
-            always_update=False,
-        )
-        self.station_id = station_id
-        self._url = station["url"]
-        self._etag: str | None = None
-        self._last_modified: str | None = None
-        self._archive: bytes | None = None
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        headers = {}
-        if self._etag:
-            headers["If-None-Match"] = self._etag
-        if self._last_modified:
-            headers["If-Modified-Since"] = self._last_modified
-        try:
-            session = async_get_clientsession(self.hass)
-            async with session.get(
-                self._url,
-                headers=headers,
-                timeout=ClientTimeout(total=15),
-            ) as response:
-                if response.status == 304 and self._archive is not None:
-                    return await self.hass.async_add_executor_job(
-                        parse_dwd_precipitation,
-                        self._archive,
-                        self.station_id,
-                    )
-                response.raise_for_status()
-                archive = await _async_read_limited(response)
-                etag = response.headers.get("ETag")
-                last_modified = response.headers.get("Last-Modified")
-            parsed = await self.hass.async_add_executor_job(
-                parse_dwd_precipitation, archive, self.station_id
-            )
-            self._archive = archive
-            self._etag = etag
-            self._last_modified = last_modified
-            return parsed
-        except (
-            ClientError,
-            TimeoutError,
-            PrecipitationDataError,
-            ValueError,
-        ) as err:
-            raise UpdateFailed(
-                f"DWD-Niederschlag {self.station_id} konnte nicht geladen werden: {err}"
-            ) from err
-
-
-async def _async_read_limited(response: Any) -> bytes:
+async def async_read_precipitation_archive(response: Any) -> bytes:
     content_length = response.content_length
     if content_length is not None and content_length > _MAX_DOWNLOAD_BYTES:
         raise PrecipitationDataError("DWD-Niederschlagsdatei ist zu groß")
@@ -264,7 +194,7 @@ def create_precipitation_entities(
 
 
 class DwdPrecipitationSensor(
-    CoordinatorEntity[DwdPrecipitationCoordinator],
+    CoordinatorEntity["DwdPrecipitationCoordinator"],
     SensorEntity,
 ):
     """Niederschlagssumme einer festen DWD-Station."""

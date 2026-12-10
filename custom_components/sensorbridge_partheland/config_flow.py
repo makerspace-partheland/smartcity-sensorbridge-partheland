@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant import config_entries
@@ -36,6 +38,13 @@ from .const import (
     ERROR_NO_SELECTION,
     NAME,
 )
+from .coordinator import async_selected_topics
+from .mqtt_service import MQTTConnectionError, MQTTService, MQTTSubscriptionError
+from .runtime import entry_settings
+
+_LOGGER = logging.getLogger(__name__)
+_ERROR_MQTT_CONNECTION = "mqtt_connection_failed"
+_ERROR_MQTT_SUBSCRIPTION = "mqtt_subscription_failed"
 
 _CONF_STATIONS = "stations"
 _CONF_WATER_LEVEL = "water_level"
@@ -47,6 +56,10 @@ _DEVICE_FIELDS = {
     _CONF_WATER_LEVEL: {"WaterLevel"},
     _CONF_TEMPERATURE_MOISTURE: {"Temperature", "Moisture"},
 }
+
+
+async def _async_ignore_probe_message(_topic: str, _payload: Any) -> None:
+    """Die Verbindungsprüfung benötigt keine Messwerte."""
 
 
 class _AccumulatingSelectionFlow:
@@ -74,7 +87,6 @@ class _AccumulatingSelectionFlow:
             include_dwd_precipitation_belgershain
         )
         self.include_geobox_brandis = include_geobox_brandis
-        self.extras_changed = False
         self.visible_devices: set[str] = set()
         self.visible_medians: set[str] = set()
         self.sensor_singular_text = "Sensor"
@@ -222,7 +234,6 @@ class _AccumulatingSelectionFlow:
             self.include_geobox_brandis = bool(
                 user_input.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)
             )
-            self.extras_changed = True
             return self._show_selection_menu()
 
         return self.async_show_form(
@@ -368,6 +379,21 @@ class _AccumulatingSelectionFlow:
             },
         )
 
+    def _selection_options(self, selected_devices: list[str]) -> dict[str, Any]:
+        """Gib die vom Nutzer gewählte Konfiguration zurück."""
+        return {
+            CONF_SELECTED_DEVICES: selected_devices,
+            CONF_SELECTED_MEDIAN_ENTITIES: sorted(self.selected_medians),
+            CONF_INCLUDE_DWD_POLLEN: self.include_dwd_pollen,
+            CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS: (
+                self.include_dwd_precipitation_brandis
+            ),
+            CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN: (
+                self.include_dwd_precipitation_belgershain
+            ),
+            CONF_INCLUDE_GEOBOX_BRANDIS: self.include_geobox_brandis,
+        }
+
 
 class ConfigFlow(
     _AccumulatingSelectionFlow,
@@ -393,17 +419,32 @@ class ConfigFlow(
         if not self.config_service or not await self.config_service.validate_config():
             return self.async_abort(reason=ABORT_NO_DEVICES)
 
+        return await self._async_open_catalog(retry=False)
+
+    async def async_step_retry_catalog(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        return await self._async_open_catalog(retry=True)
+
+    async def _async_open_catalog(self, *, retry: bool) -> FlowResult:
+        assert self.config_service is not None
         try:
+            if retry:
+                await self.config_service.async_get_catalog(force_refresh=True)
             await self._load_devices()
         except DeviceCatalogError:
             await self._load_medians()
-            return self._show_device_selection_form(
-                set(),
-                set(self.median_entities),
-                errors={"base": ERROR_CANNOT_CONNECT},
-            )
+            return await self.async_step_catalog_unavailable()
 
         return self._show_start_menu()
+
+    async def async_step_catalog_unavailable(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        choices = ["retry_catalog"]
+        if self.median_entities:
+            choices.append("all_devices")
+        return self.async_show_menu(step_id="catalog_unavailable", menu_options=choices)
 
     async def async_step_finish(
         self, user_input: dict[str, Any] | None = None
@@ -425,22 +466,45 @@ class ConfigFlow(
                 set(self.median_entities),
                 errors={"base": ERROR_CANNOT_CONNECT},
             )
+        if error := await self._async_check_mqtt(selected_devices):
+            return self._show_device_selection_form(
+                set(self.devices), set(self.median_entities), errors={"base": error}
+            )
         return self.async_create_entry(
             title=NAME,
-            data={
-                CONF_SELECTED_DEVICES: selected_devices,
-                CONF_SELECTED_MEDIAN_ENTITIES: sorted(self.selected_medians),
-                CONF_DEVICE_METADATA: metadata,
-                CONF_INCLUDE_DWD_POLLEN: self.include_dwd_pollen,
-                CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS: (
-                    self.include_dwd_precipitation_brandis
-                ),
-                CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN: (
-                    self.include_dwd_precipitation_belgershain
-                ),
-                CONF_INCLUDE_GEOBOX_BRANDIS: self.include_geobox_brandis,
-            },
+            data={CONF_DEVICE_METADATA: metadata},
+            options=self._selection_options(selected_devices),
         )
+
+    async def _async_check_mqtt(self, selected_devices: list[str]) -> str | None:
+        """Prüfe, ob der Broker alle ausgewählten Abonnements bestätigt."""
+        assert self.config_service is not None
+        try:
+            topics = await async_selected_topics(
+                self.config_service, selected_devices, sorted(self.selected_medians)
+            )
+        except MQTTSubscriptionError:
+            return _ERROR_MQTT_SUBSCRIPTION
+
+        mqtt = MQTTService(self.hass, self.config_service, f"setup-{uuid4().hex}")
+        error = None
+        try:
+            for topic in topics:
+                await mqtt.subscribe(topic, _async_ignore_probe_message)
+            await mqtt.async_verify_subscriptions(topics)
+        except MQTTSubscriptionError:
+            error = _ERROR_MQTT_SUBSCRIPTION
+        except MQTTConnectionError:
+            error = _ERROR_MQTT_CONNECTION
+        finally:
+            try:
+                await mqtt.disconnect()
+            except Exception:
+                _LOGGER.warning(
+                    "Die MQTT-Prüfverbindung konnte nicht vollständig getrennt werden"
+                )
+                error = error or _ERROR_MQTT_CONNECTION
+        return error
 
     async def _async_initialize_config_service(self) -> None:
         if self.config_service is None:
@@ -455,7 +519,7 @@ class ConfigFlow(
 
 class OptionsFlowHandler(
     _AccumulatingSelectionFlow,
-    config_entries.OptionsFlow,
+    config_entries.OptionsFlowWithReload,
 ):
     """Ändert die Geräteauswahl ohne bestehende Einträge zu verlieren."""
 
@@ -468,25 +532,16 @@ class OptionsFlowHandler(
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        current_devices = list(self.config_entry.data.get(CONF_SELECTED_DEVICES, []))
-        current_medians = list(
-            self.config_entry.data.get(CONF_SELECTED_MEDIAN_ENTITIES, [])
-        )
+        settings = entry_settings(self.config_entry)
+        current_devices = list(settings.get(CONF_SELECTED_DEVICES, []))
+        current_medians = list(settings.get(CONF_SELECTED_MEDIAN_ENTITIES, []))
         self._init_selection_state(
             current_devices,
             current_medians,
-            bool(self.config_entry.data.get(CONF_INCLUDE_DWD_POLLEN, False)),
-            bool(
-                self.config_entry.data.get(
-                    CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False
-                )
-            ),
-            bool(
-                self.config_entry.data.get(
-                    CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False
-                )
-            ),
-            bool(self.config_entry.data.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)),
+            bool(settings.get(CONF_INCLUDE_DWD_POLLEN, False)),
+            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False)),
+            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False)),
+            bool(settings.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)),
         )
         await self._async_initialize_config_service()
         assert self.config_service is not None
@@ -525,33 +580,17 @@ class OptionsFlowHandler(
                 errors={"base": ERROR_CANNOT_CONNECT},
             )
 
-        new_data = {
-            **self.config_entry.data,
-            CONF_SELECTED_DEVICES: selected_devices,
-            CONF_SELECTED_MEDIAN_ENTITIES: sorted(self.selected_medians),
-            CONF_DEVICE_METADATA: metadata,
-        }
-        if self.extras_changed or CONF_INCLUDE_DWD_POLLEN in self.config_entry.data:
-            new_data[CONF_INCLUDE_DWD_POLLEN] = self.include_dwd_pollen
-        if (
-            self.extras_changed
-            or CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS in self.config_entry.data
-        ):
-            new_data[CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] = (
-                self.include_dwd_precipitation_brandis
-            )
-        if (
-            self.extras_changed
-            or CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN in self.config_entry.data
-        ):
-            new_data[CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN] = (
-                self.include_dwd_precipitation_belgershain
-            )
-        if self.extras_changed or CONF_INCLUDE_GEOBOX_BRANDIS in self.config_entry.data:
-            new_data[CONF_INCLUDE_GEOBOX_BRANDIS] = self.include_geobox_brandis
-        self.hass.config_entries.async_update_entry(self.config_entry, data=new_data)
-        await self.hass.config_entries.async_reload(self.config_entry.entry_id)
-        return self.async_create_entry(title="", data={})
+        selection = self._selection_options(selected_devices)
+        entry = self.config_entry
+        data = {key: value for key, value in entry.data.items() if key not in selection}
+        data[CONF_DEVICE_METADATA] = metadata
+        options = {**entry.options, **selection}
+
+        data_changed = self.hass.config_entries.async_update_entry(entry, data=data)
+        if data_changed and options == entry.options:
+            # Eine reine Cache-Aktualisierung löst keinen nativen Options-Reload aus.
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return self.async_create_entry(title="", data=options)
 
     async def _async_initialize_config_service(self) -> None:
         if self.config_service is None:

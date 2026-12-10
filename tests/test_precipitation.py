@@ -7,9 +7,11 @@ from unittest.mock import AsyncMock
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
+from freezegun import freeze_time
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.sensorbridge_partheland import (
@@ -20,8 +22,10 @@ from custom_components.sensorbridge_partheland.const import (
     DOMAIN,
     DWD_PRECIPITATION_STATIONS,
 )
-from custom_components.sensorbridge_partheland.precipitation import (
+from custom_components.sensorbridge_partheland.coordinator import (
     DwdPrecipitationCoordinator,
+)
+from custom_components.sensorbridge_partheland.precipitation import (
     PrecipitationDataError,
     create_precipitation_entities,
     parse_dwd_precipitation,
@@ -159,7 +163,8 @@ async def test_precipitation_entities_have_stable_identity_and_semantics(hass):
 async def test_coordinator_reparses_cached_archive_after_not_modified(
     hass, mocker
 ):
-    archive = _archive()
+    archive = _archive(end=datetime(2026, 7, 23, 21, 55, tzinfo=UTC), count=288)
+    last_modified = "Thu, 23 Jul 2026 21:56:00 GMT"
 
     class _Content:
         async def iter_chunked(self, size):
@@ -170,7 +175,7 @@ async def test_coordinator_reparses_cached_archive_after_not_modified(
             self.status = status
             self.content_length = len(archive) if status == 200 else 0
             self.content = _Content()
-            self.headers = {"ETag": '"test"'}
+            self.headers = {"ETag": '"test"', "Last-Modified": last_modified}
 
         async def __aenter__(self):
             return self
@@ -183,38 +188,39 @@ async def test_coordinator_reparses_cached_archive_after_not_modified(
 
     class _Session:
         def __init__(self):
-            self.responses = iter((_Response(200), _Response(304)))
+            self.responses = iter((_Response(200), _Response(304), _Response(304)))
+            self.headers = []
 
         def get(self, *args, **kwargs):
+            self.headers.append(kwargs["headers"])
             return next(self.responses)
 
-    parse_mock = mocker.patch(
-        "custom_components.sensorbridge_partheland.precipitation."
-        "parse_dwd_precipitation",
-        side_effect=(
-            {"last_hour": 1.0, "today": 2.0},
-            {"last_hour": 1.0, "today": None},
-        ),
-    )
+    session = _Session()
     mocker.patch(
-        "custom_components.sensorbridge_partheland.precipitation."
+        "custom_components.sensorbridge_partheland.coordinator."
         "async_get_clientsession",
-        return_value=_Session(),
+        return_value=session,
     )
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     coordinator = DwdPrecipitationCoordinator(hass, entry, "07362")
 
-    assert await coordinator._async_update_data() == {
-        "last_hour": 1.0,
-        "today": 2.0,
-    }
-    assert await coordinator._async_update_data() == {
-        "last_hour": 1.0,
-        "today": None,
-    }
-    assert parse_mock.call_count == 2
-    assert parse_mock.call_args_list[1].args == (archive, "07362")
+    assert coordinator.update_interval == timedelta(minutes=15)
+    with freeze_time("2026-07-23T21:59:00+00:00", real_asyncio=True):
+        first = await coordinator._async_update_data()
+    with freeze_time("2026-07-23T22:01:00+00:00", real_asyncio=True):
+        second = await coordinator._async_update_data()
+
+    with freeze_time("2026-07-24T00:01:00+00:00", real_asyncio=True):
+        with pytest.raises(UpdateFailed, match="DWD-Niederschlagsdaten sind veraltet"):
+            await coordinator._async_update_data()
+
+    assert first["today"] == 28.7
+    assert second["today"] is None
+    assert first["last_hour"] == second["last_hour"] == 1.2
+    assert first["last_measurement"] == second["last_measurement"]
+    validators = {"If-None-Match": '"test"', "If-Modified-Since": last_modified}
+    assert session.headers == [{}, validators, validators]
 
 
 async def test_removing_precipitation_device_disables_and_stops_only_source(hass):
@@ -251,7 +257,7 @@ async def test_removing_precipitation_device_disables_and_stops_only_source(hass
 
     assert await async_remove_config_entry_device(hass, entry, device) is True
 
-    assert entry.data[CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] is False
+    assert entry.options[CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] is False
     coordinator.async_shutdown.assert_awaited_once_with()
     other_coordinator.async_shutdown.assert_not_awaited()
     assert station["source"] not in entry.runtime_data.supplemental_coordinators

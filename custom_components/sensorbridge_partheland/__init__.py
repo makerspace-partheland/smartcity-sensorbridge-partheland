@@ -6,7 +6,9 @@ HA 2025 Compliant - Moderne Integration für Umweltsensorik
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from pathlib import Path
 from typing import Any, Callable
 
 from homeassistant.config_entries import (
@@ -14,9 +16,11 @@ from homeassistant.config_entries import (
     ConfigEntryError,
     ConfigEntryNotReady,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .api_client import DeviceCatalogError
@@ -35,12 +39,14 @@ from .const import (
     GEOBOX_BRANDIS_DEVICE_ID,
     GEOBOX_BRANDIS_SOURCE,
     PLATFORMS,
+    SELECTION_OPTION_KEYS,
 )
 from .entity_factory import EntityFactory
 from .error_handler import ErrorHandler
 from .mqtt_service import MQTTService
 from .parser_service import ParserService
-from .runtime import SensorBridgeConfigEntry, SensorBridgeRuntimeData
+from .runtime import SensorBridgeConfigEntry, SensorBridgeRuntimeData, entry_settings
+from .translation_helper import sensor_names_from_translations
 
 _LOGGER = logging.getLogger(__name__)
 _SHUTDOWN_ATTEMPTS = 3
@@ -51,14 +57,31 @@ _PENDING_RUNTIME_TASKS = "pending_runtime_tasks"
 async def async_migrate_entry(
     hass: HomeAssistant, config_entry: ConfigEntry
 ) -> bool:
-    """Migriert bestehende Config Entries auf den API-basierten Katalog."""
+    """Übernimmt die Auswahl vorhandener Einträge in die Optionen."""
     if config_entry.version >= CONFIG_ENTRY_VERSION:
-        return True
+        return config_entry.version == CONFIG_ENTRY_VERSION
 
+    data = dict(config_entry.data)
+    options = {key: data.pop(key) for key in SELECTION_OPTION_KEYS if key in data}
+    options.update(config_entry.options)
+    if config_entry.version == 1:
+        data[CONF_DEVICE_METADATA] = await _async_legacy_device_metadata(
+            hass, config_entry, list(options.get(CONF_SELECTED_DEVICES, []))
+        )
+
+    hass.config_entries.async_update_entry(
+        config_entry, data=data, options=options, version=CONFIG_ENTRY_VERSION
+    )
+    return True
+
+
+async def _async_legacy_device_metadata(
+    hass: HomeAssistant, config_entry: ConfigEntry, selected_ids: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Übernimmt Gerätedaten eines Eintrags mit der ersten Schemaversion."""
     service = ConfigService(hass)
     data = dict(config_entry.data)
     service.register_entry_data(data)
-    selected_ids = list(data.get(CONF_SELECTED_DEVICES, []))
 
     try:
         await service.async_get_catalog()
@@ -96,49 +119,27 @@ async def async_migrate_entry(
             if sensor_name not in sensors:
                 sensors.append(sensor_name)
 
-    data[CONF_DEVICE_METADATA] = metadata
-    hass.config_entries.async_update_entry(
-        config_entry, data=data, version=CONFIG_ENTRY_VERSION
-    )
-    return True
+    return metadata
 
 
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    """Set up the SmartCity SensorBridge Partheland integration."""
+    """Registriert die Diagnoseaktionen beim Laden der Integration."""
+    hass.data.setdefault(DOMAIN, {})
+    registered = []
     try:
-        _LOGGER.info("Setting up SmartCity SensorBridge Partheland")
-
-        # Domain in hass.data initialisieren
-        hass.data.setdefault(DOMAIN, {})
-
-        # Hinweis: Geräte-Icons werden nicht separat gecacht – Gerätelisten-Icons stammen
-        # aus der primären Entität (MDI), nicht aus benutzerdefinierten Mappings.
-
-        # Debug-Services registrieren (nur wenn noch nicht registriert)
-        try:
-            hass.services.async_register(
-                DOMAIN, "debug_translations", debug_translations_service
-            )
-            hass.services.async_register(
-                DOMAIN, "test_translations", test_translations_service
-            )
-            hass.services.async_register(
-                DOMAIN,
-                "debug_translation_file",
-                debug_translation_file_service,
-            )
-            _LOGGER.debug("Debug-Services erfolgreich registriert")
-        except Exception as e:
-            _LOGGER.warning("Fehler bei der Service-Registrierung: %s", e)
-
-        _LOGGER.info(
-            "SmartCity SensorBridge Partheland erfolgreich initialisiert"
-        )
-        return True
-
-    except Exception as e:
-        _LOGGER.error("Fehler beim Setup der Integration: %s", e)
+        for name, handler in (
+            ("debug_translations", debug_translations_service),
+            ("test_translations", test_translations_service),
+            ("debug_translation_file", debug_translation_file_service),
+        ):
+            hass.services.async_register(DOMAIN, name, handler)
+            registered.append(name)
+    except Exception:
+        for name in registered:
+            hass.services.async_remove(DOMAIN, name)
+        _LOGGER.exception("Die SensorBridge-Diagnoseaktionen konnten nicht registriert werden")
         return False
+    return True
 
 
 async def _async_create_runtime(
@@ -526,8 +527,9 @@ async def async_setup_entry(
         runtime.pending_platforms.clear()
 
         # Config Entry Daten loggen
-        selected_devices = entry.data.get("selected_devices", [])
-        selected_median_entities = entry.data.get(
+        settings = entry_settings(entry)
+        selected_devices = settings.get("selected_devices", [])
+        selected_median_entities = settings.get(
             "selected_median_entities", []
         )
         _LOGGER.debug(
@@ -537,8 +539,8 @@ async def async_setup_entry(
         )
 
         supplemental_tasks: list[asyncio.Task] = []
-        if entry.data.get(CONF_INCLUDE_DWD_POLLEN, False):
-            from .pollen import DwdPollenCoordinator
+        if settings.get(CONF_INCLUDE_DWD_POLLEN, False):
+            from .coordinator import DwdPollenCoordinator
 
             supplemental_tasks.append(
                 hass.async_create_task(
@@ -551,9 +553,9 @@ async def async_setup_entry(
                 )
             )
         for station_id, station in DWD_PRECIPITATION_STATIONS.items():
-            if not entry.data.get(station["config_key"], False):
+            if not settings.get(station["config_key"], False):
                 continue
-            from .precipitation import DwdPrecipitationCoordinator
+            from .coordinator import DwdPrecipitationCoordinator
 
             supplemental_tasks.append(
                 hass.async_create_task(
@@ -567,8 +569,8 @@ async def async_setup_entry(
                     )
                 )
             )
-        if entry.data.get(CONF_INCLUDE_GEOBOX_BRANDIS, False):
-            from .geobox import GeoBoxBrandisCoordinator
+        if settings.get(CONF_INCLUDE_GEOBOX_BRANDIS, False):
+            from .coordinator import GeoBoxBrandisCoordinator
 
             supplemental_tasks.append(
                 hass.async_create_task(
@@ -582,13 +584,21 @@ async def async_setup_entry(
             )
 
         try:
-            await runtime.coordinator.async_start()
+            mqtt_ready = await runtime.coordinator.async_start()
         except BaseException:
             for task in supplemental_tasks:
                 task.cancel()
             await asyncio.gather(*supplemental_tasks, return_exceptions=True)
             raise
         await asyncio.gather(*supplemental_tasks)
+
+        if not (mqtt_ready and runtime.coordinator.last_update_success) and not any(
+            source.last_update_success
+            for source in runtime.supplemental_coordinators.values()
+        ):
+            raise UpdateFailed(
+                str(runtime.coordinator.last_exception or "MQTT-Empfang nicht bestätigt")
+            )
 
         platforms_started = True
         runtime.pending_platforms = {str(platform) for platform in PLATFORMS}
@@ -681,44 +691,45 @@ async def async_remove_config_entry_device(
 
         external_id = external_ids[0]
 
-        data = dict(entry.data)
+        settings = entry_settings(entry)
+        options = dict(entry.options)
         changed = False
         removed_source: str | None = None
 
         # Aus ausgewählten Geräten entfernen
-        if external_id in data.get(CONF_SELECTED_DEVICES, []):
-            data[CONF_SELECTED_DEVICES] = [d for d in data.get(CONF_SELECTED_DEVICES, []) if d != external_id]
+        if external_id in settings.get(CONF_SELECTED_DEVICES, []):
+            options[CONF_SELECTED_DEVICES] = [d for d in settings.get(CONF_SELECTED_DEVICES, []) if d != external_id]
             changed = True
 
         # Aus ausgewählten Median-Entities entfernen
-        if external_id in data.get(CONF_SELECTED_MEDIAN_ENTITIES, []):
-            data[CONF_SELECTED_MEDIAN_ENTITIES] = [
-                m for m in data.get(CONF_SELECTED_MEDIAN_ENTITIES, []) if m != external_id
+        if external_id in settings.get(CONF_SELECTED_MEDIAN_ENTITIES, []):
+            options[CONF_SELECTED_MEDIAN_ENTITIES] = [
+                m for m in settings.get(CONF_SELECTED_MEDIAN_ENTITIES, []) if m != external_id
             ]
             changed = True
 
         if external_id == DWD_POLLEN_DEVICE_ID:
             removed_source = DWD_POLLEN_SOURCE
-            if data.get(CONF_INCLUDE_DWD_POLLEN, False):
-                data[CONF_INCLUDE_DWD_POLLEN] = False
+            if settings.get(CONF_INCLUDE_DWD_POLLEN, False):
+                options[CONF_INCLUDE_DWD_POLLEN] = False
                 changed = True
 
         for station in DWD_PRECIPITATION_STATIONS.values():
             if external_id == station["device_id"]:
                 removed_source = station["source"]
-                if data.get(station["config_key"], False):
-                    data[station["config_key"]] = False
+                if settings.get(station["config_key"], False):
+                    options[station["config_key"]] = False
                     changed = True
                 break
         if external_id == GEOBOX_BRANDIS_DEVICE_ID:
             removed_source = GEOBOX_BRANDIS_SOURCE
-            if data.get(CONF_INCLUDE_GEOBOX_BRANDIS, False):
-                data[CONF_INCLUDE_GEOBOX_BRANDIS] = False
+            if settings.get(CONF_INCLUDE_GEOBOX_BRANDIS, False):
+                options[CONF_INCLUDE_GEOBOX_BRANDIS] = False
                 changed = True
 
         if changed:
             # 1) Config-Entry aktualisieren (damit Auswahl konsistent ist)
-            hass.config_entries.async_update_entry(entry, data=data)
+            hass.config_entries.async_update_entry(entry, options=options)
 
         if removed_source is not None:
             runtime = getattr(entry, "runtime_data", None)
@@ -779,15 +790,16 @@ async def _async_cleanup_unselected_entities_and_devices(
     - Entfernt anschließend verwaiste Geräte ohne verbleibende Entitäten
     """
 
-    selected_devices = set(entry.data.get("selected_devices", []))
-    selected_median = set(entry.data.get("selected_median_entities", []))
+    settings = entry_settings(entry)
+    selected_devices = set(settings.get("selected_devices", []))
+    selected_median = set(settings.get("selected_median_entities", []))
     selected_supplemental = set()
-    if entry.data.get(CONF_INCLUDE_DWD_POLLEN, False):
+    if settings.get(CONF_INCLUDE_DWD_POLLEN, False):
         selected_supplemental.add(DWD_POLLEN_DEVICE_ID)
     for station in DWD_PRECIPITATION_STATIONS.values():
-        if entry.data.get(station["config_key"], False):
+        if settings.get(station["config_key"], False):
             selected_supplemental.add(station["device_id"])
-    if entry.data.get(CONF_INCLUDE_GEOBOX_BRANDIS, False):
+    if settings.get(CONF_INCLUDE_GEOBOX_BRANDIS, False):
         selected_supplemental.add(GEOBOX_BRANDIS_DEVICE_ID)
 
     entity_registry = er.async_get(hass)
@@ -832,173 +844,94 @@ async def _async_cleanup_unselected_entities_and_devices(
                 _LOGGER.debug("Konnte Gerät %s nicht entfernen: %s", device_id, e)
 
 
-async def debug_translations_service(hass: HomeAssistant, call) -> None:
-    """Service zum Debug der Übersetzungen."""
-    try:
-        _LOGGER.info("Translation Debug Service gestartet")
+def _registered_sensors(hass: HomeAssistant) -> list[er.RegistryEntry]:
+    return [
+        entry for entry in er.async_get(hass).entities.values()
+        if entry.domain == "sensor" and entry.platform == DOMAIN
+    ]
 
-        if DOMAIN not in hass.data:
-            _LOGGER.error("Domain %s nicht in hass.data gefunden", DOMAIN)
-            return
 
-        config_service = next(
-            (
-                runtime.config_service
-                for entry in hass.config_entries.async_entries(DOMAIN)
-                if (runtime := getattr(entry, "runtime_data", None))
-                is not None
-            ),
-            None,
+async def debug_translations_service(call: ServiceCall) -> None:
+    """Protokolliert die Übersetzungsdiagnose des geladenen Eintrags."""
+    hass = call.hass
+    for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if runtime is not None:
+            break
+    else:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="translation_entry_not_loaded"
         )
-        if config_service:
-            # Translation-API direkt testen
-            from homeassistant.helpers.translation import async_get_translations
 
-            translations = await async_get_translations(
-                hass, hass.config.language, "entity", [DOMAIN]
-            )
-
-            _LOGGER.info("=== TRANSLATION DEBUG ===")
-            _LOGGER.info("Language: %s", hass.config.language)
-            _LOGGER.info("Domain: %s", DOMAIN)
-            _LOGGER.info("Raw translations: %s", translations)
-
-            # Sensor-Translations extrahieren
-            sensor_translations = translations.get("sensor", {})
-            _LOGGER.info("Sensor translations: %s", sensor_translations)
-
-            # Alle Sensor-Entities finden und testen
-            import homeassistant.helpers.entity_registry
-
-            entity_registry = (
-                homeassistant.helpers.entity_registry.async_get(hass)
-            )
-
-            if entity_registry:
-                for entity_id, entity in entity_registry.entities.items():
-                    if entity.domain == "sensor" and DOMAIN in entity_id:
-                        _LOGGER.info("Entity %s:", entity_id)
-                        _LOGGER.info(
-                            "  - translation_key: %s",
-                            getattr(entity, "translation_key", "N/A"),
-                        )
-                        _LOGGER.info(
-                            "  - has_entity_name: %s",
-                            getattr(entity, "has_entity_name", "N/A"),
-                        )
-                        _LOGGER.info(
-                            "  - name: %s", getattr(entity, "name", "N/A")
-                        )
-
-                        # Translation für diese Entity testen
-                        translation_key = getattr(
-                            entity, "translation_key", None
-                        )
-                        if (
-                            translation_key
-                            and translation_key in sensor_translations
-                        ):
-                            _LOGGER.info(
-                                "  - Translation gefunden: %s",
-                                sensor_translations[translation_key],
-                            )
-                        else:
-                            _LOGGER.warning(
-                                "  - Keine Translation gefunden für key: %s",
-                                translation_key,
-                            )
-
-            debug_info = await config_service.debug_translations()
-            _LOGGER.info("ConfigService Debug: %s", debug_info)
-
+    info = await runtime.config_service.debug_translations()
+    if "error" in info:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="translation_lookup_failed",
+            translation_placeholders={"reason": str(info["error"])},
+        )
+    _LOGGER.info("Übersetzungsdiagnose für %s: %s", hass.config.language, info)
+    names = info["sensor_names"]
+    for sensor in _registered_sensors(hass):
+        key = sensor.translation_key
+        if key and (name := names.get(key)):
+            _LOGGER.info("%s: %s (%s)", sensor.entity_id, name, key)
         else:
-            _LOGGER.error("ConfigService nicht verfügbar")
-
-    except Exception as e:
-        _LOGGER.error("Fehler im Translation Debug Service: %s", e)
+            _LOGGER.warning("Kein übersetzter Name für %s (Schlüssel: %s)", sensor.entity_id, key)
 
 
-async def test_translations_service(hass: HomeAssistant, call) -> None:
-    """Service zum Test der Übersetzungen für alle Sensor-Entities."""
+async def _entity_translations(hass: HomeAssistant) -> dict[str, str]:
     try:
-        _LOGGER.info("Translation Test Service gestartet")
-
-        # Alle Sensor-Entities finden
-        sensor_entities = []
-
-        # Entity Registry verwenden
-        entity_registry = hass.helpers.entity_registry.async_get(hass)
-        if entity_registry:
-            for entity_id, entity in entity_registry.entities.items():
-                if entity.domain == "sensor" and DOMAIN in entity_id:
-                    sensor_entities.append(entity_id)
-
-        _LOGGER.info("Gefundene Sensor-Entities: %s", sensor_entities)
-
-        # Translation-Tests für jede Entity ausführen
-        for entity_id in sensor_entities:
-            entity = hass.states.get(entity_id)
-            if entity:
-                friendly_name = entity.attributes.get(
-                    "friendly_name", entity.name
-                )
-                _LOGGER.info("Entity %s: %s", entity_id, friendly_name)
-            else:
-                _LOGGER.warning(
-                    "Entity %s nicht in States gefunden", entity_id
-                )
-
-        _LOGGER.info("Translation Test Service abgeschlossen")
-
-    except Exception as e:
-        _LOGGER.error("Fehler im Translation Test Service: %s", e)
+        return await async_get_translations(hass, hass.config.language, "entity", [DOMAIN])
+    except Exception as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="translation_lookup_failed",
+            translation_placeholders={"reason": str(err)},
+        ) from err
 
 
-async def debug_translation_file_service(hass: HomeAssistant, call) -> None:
-    """Service zum direkten Debug der Translation-Datei."""
-    try:
-        _LOGGER.info("=== TRANSLATION FILE DEBUG ===")
-
-        # Translation-Datei direkt lesen
-        import json
-        import os
-
-        translation_file = os.path.join(
-            hass.config.config_dir,
-            "custom_components",
-            "sensorbridge_partheland",
-            "translations",
-            "de.json",
+async def test_translations_service(call: ServiceCall) -> None:
+    """Prüft die übersetzten Namen aller registrierten SensorBridge-Sensoren."""
+    hass = call.hass
+    sensors = _registered_sensors(hass)
+    if not sensors:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN, translation_key="no_registered_sensors"
+        )
+    names = sensor_names_from_translations(await _entity_translations(hass))
+    missing = []
+    for sensor in sensors:
+        key = sensor.translation_key
+        if key and (name := names.get(key)):
+            state = hass.states.get(sensor.entity_id)
+            _LOGGER.info(
+                "%s: Übersetzung %s (%s), Anzeigename: %s",
+                sensor.entity_id, name, key, state.name if state else sensor.name,
+            )
+        else:
+            missing.append(sensor.entity_id)
+    if missing:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="missing_sensor_translations",
+            translation_placeholders={"language": hass.config.language, "entities": ", ".join(missing)},
         )
 
-        _LOGGER.info("Translation file path: %s", translation_file)
-        _LOGGER.info("File exists: %s", os.path.exists(translation_file))
 
-        if os.path.exists(translation_file):
-            with open(translation_file, "r", encoding="utf-8") as f:
-                content = f.read()
-                _LOGGER.info("File content length: %d", len(content))
-                _LOGGER.info("File content: %s", content)
-
-                # JSON validieren
-                try:
-                    data = json.loads(content)
-                    _LOGGER.info("JSON is valid")
-                    _LOGGER.info(
-                        "Entity sensor keys: %s",
-                        list(data.get("entity", {}).get("sensor", {}).keys()),
-                    )
-                except json.JSONDecodeError as e:
-                    _LOGGER.error("JSON validation failed: %s", e)
-
-        # HA Translation API testen
-        from homeassistant.helpers.translation import async_get_translations
-
-        translations = await async_get_translations(
-            hass, hass.config.language, "entity", [DOMAIN]
-        )
-
-        _LOGGER.info("HA Translation API result: %s", translations)
-
-    except Exception as e:
-        _LOGGER.error("Fehler im Translation File Debug Service: %s", e)
+async def debug_translation_file_service(call: ServiceCall) -> None:
+    """Prüft die mitgelieferte deutsche Übersetzungsdatei."""
+    path = Path(__file__).parent / "translations" / "de.json"
+    try:
+        content = await call.hass.async_add_executor_job(path.read_text, "utf-8")
+        data = json.loads(content)
+        sensor_keys = list(data["entity"]["sensor"].keys())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="translation_file_failed",
+            translation_placeholders={"reason": str(err)},
+        ) from err
+    _LOGGER.info("Deutsche Übersetzungsdatei %s: %s", path, content)
+    _LOGGER.info("Übersetzungsschlüssel für Sensoren: %s", sensor_keys)
+    _LOGGER.info("Von Home Assistant geladene Übersetzungen: %s", await _entity_translations(call.hass))

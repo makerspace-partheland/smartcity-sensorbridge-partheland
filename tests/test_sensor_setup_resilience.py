@@ -129,14 +129,16 @@ async def test_one_entity_group_failure_does_not_drop_other_groups(
         geobox_factory.side_effect = RuntimeError("geobox failed")
 
     add_entities = Mock()
-    await sensor_platform.async_setup_entry(hass, entry, add_entities)
-
-    expected = [
-        entity
-        for group, entity in entities.items()
-        if group != failing_group
-    ]
-    add_entities.assert_called_once_with(expected)
+    try:
+        await sensor_platform.async_setup_entry(hass, entry, add_entities)
+        expected = [
+            entity
+            for group, entity in entities.items()
+            if group != failing_group
+        ]
+        add_entities.assert_called_once_with(expected)
+    finally:
+        await entry._async_process_on_unload(hass)
 
 
 async def test_async_add_entities_failure_propagates(hass, mocker):

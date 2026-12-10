@@ -1,4 +1,21 @@
 {
+  "exceptions": {
+    "translation_entry_not_loaded": {
+      "message": "Für die Übersetzungsdiagnose muss ein SensorBridge-Eintrag geladen sein."
+    },
+    "translation_lookup_failed": {
+      "message": "Die Übersetzungen konnten nicht geladen werden: {reason}"
+    },
+    "no_registered_sensors": {
+      "message": "Für die Prüfung muss mindestens ein SensorBridge-Sensor registriert sein."
+    },
+    "missing_sensor_translations": {
+      "message": "Für folgende Sensoren fehlt in der Sprache {language} ein übersetzter Name: {entities}"
+    },
+    "translation_file_failed": {
+      "message": "Die mitgelieferte deutsche Übersetzungsdatei konnte nicht gelesen oder ausgewertet werden: {reason}"
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -8,22 +25,39 @@
           "all_devices": "Alle Messquellen anzeigen"
         }
       },
+      "catalog_unavailable": {
+        "title": "Messstellenkatalog nicht erreichbar",
+        "menu_options": {
+          "retry_catalog": "Katalog erneut laden",
+          "all_devices": "Verfügbare Mediane auswählen"
+        }
+      },
       "search": {
         "title": "Messquelle suchen",
         "description": "Suche nach Ort, Name, ID oder Typ. Aktuell ausgewählt: {selected_count}.",
         "data": {
           "search_term": "Suchbegriff"
+        },
+        "data_description": {
+          "search_term": "Ein Teil des Namens oder der ID genügt."
         }
       },
       "device_selection": {
         "title": "Messquellen auswählen",
-        "description": "{result_count} Messquellen · {selected_count} ausgewählt. Auswahl außerhalb dieser Liste bleibt erhalten.",
+        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Insgesamt ausgewählt: {selected_count}. Eine weitere Suche behält die bisherige Auswahl bei.",
         "data": {
           "stations": "senseBox",
           "water_level": "Wasserstand",
           "temperature_moisture": "Temperatur und Feuchte",
           "other": "Weitere Messquellen",
           "selected_median_entities": "Mediane"
+        },
+        "data_description": {
+          "stations": "Wähle senseBox:home-Stationen für die Umweltmesswerte einzelner Standorte.",
+          "water_level": "Wähle Messstellen für Wasserstand oder Wassertiefe.",
+          "temperature_moisture": "Wähle Temperaturmessstellen sowie Boden- und Blattsensoren.",
+          "other": "Hier stehen Messquellen ohne passende Gerätegruppe, etwa bereits ausgewählte Quellen mit unbekanntem Typ.",
+          "selected_median_entities": "Jeder Median fasst Messwerte für einen Ort oder das gesamte Partheland zusammen."
         }
       },
       "selection_menu": {
@@ -54,6 +88,8 @@
     },
     "error": {
       "cannot_connect": "Der Messquellenkatalog konnte nicht geladen werden",
+      "mqtt_connection_failed": "Die Verbindung zum MQTT-Broker konnte nicht geprüft werden. Prüfe, ob Home Assistant den Broker erreichen kann, und versuche es erneut.",
+      "mqtt_subscription_failed": "Nicht alle ausgewählten Messquellen konnten über MQTT abonniert werden. Prüfe deine Auswahl und versuche es erneut.",
       "keine_treffer": "Keine passenden Messquellen gefunden",
       "unknown": "Unerwarteter Fehler",
       "mindestens_eine_auswahl": "Bitte wähle mindestens eine Messquelle",
@@ -80,17 +116,27 @@
         "description": "Suche nach Ort, Name, ID oder Typ. Aktuell ausgewählt: {selected_count}.",
         "data": {
           "search_term": "Suchbegriff"
+        },
+        "data_description": {
+          "search_term": "Ein Teil des Namens oder der ID genügt."
         }
       },
       "device_selection": {
         "title": "Messquellen auswählen",
-        "description": "{result_count} Messquellen · {selected_count} ausgewählt. Auswahl außerhalb dieser Liste bleibt erhalten.",
+        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Insgesamt ausgewählt: {selected_count}. Eine weitere Suche behält die bisherige Auswahl bei.",
         "data": {
           "stations": "senseBox",
           "water_level": "Wasserstand",
           "temperature_moisture": "Temperatur und Feuchte",
           "other": "Weitere Messquellen",
           "selected_median_entities": "Mediane"
+        },
+        "data_description": {
+          "stations": "Wähle senseBox:home-Stationen für die Umweltmesswerte einzelner Standorte.",
+          "water_level": "Wähle Messstellen für Wasserstand oder Wassertiefe.",
+          "temperature_moisture": "Wähle Temperaturmessstellen sowie Boden- und Blattsensoren.",
+          "other": "Hier stehen Messquellen ohne passende Gerätegruppe, etwa bereits ausgewählte Quellen mit unbekanntem Typ.",
+          "selected_median_entities": "Jeder Median fasst Messwerte für einen Ort oder das gesamte Partheland zusammen."
         }
       },
       "selection_menu": {

@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientError, ClientTimeout
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
@@ -25,7 +16,8 @@ from .const import (
     DWD_POLLEN_URL,
 )
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .coordinator import DwdPollenCoordinator
 
 _REGION_ID = 80
 _PARTREGION_ID = 81
@@ -128,35 +120,6 @@ def _parse_dwd_datetime(value: Any) -> datetime:
         raise PollenDataError("Ungültige DWD-Aktualisierungszeit") from err
 
 
-class DwdPollenCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Lädt die DWD-Pollenflugvorhersage unabhängig von MQTT."""
-
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            name="DWD Pollenflug Tiefland Sachsen",
-            update_interval=timedelta(hours=1),
-            config_entry=entry,
-            always_update=False,
-        )
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        try:
-            session = async_get_clientsession(self.hass)
-            async with session.get(
-                DWD_POLLEN_URL,
-                timeout=ClientTimeout(total=10),
-            ) as response:
-                response.raise_for_status()
-                payload = await response.json(content_type=None)
-            return parse_dwd_pollen(payload)
-        except (ClientError, TimeoutError, PollenDataError, ValueError) as err:
-            raise UpdateFailed(
-                f"DWD-Pollenflug konnte nicht geladen werden: {err}"
-            ) from err
-
-
 def create_pollen_entities(
     coordinator: DwdPollenCoordinator,
 ) -> list[DwdPollenSensor]:
@@ -165,7 +128,7 @@ def create_pollen_entities(
 
 
 class DwdPollenSensor(
-    CoordinatorEntity[DwdPollenCoordinator],
+    CoordinatorEntity["DwdPollenCoordinator"],
     SensorEntity,
 ):
     """Pollenflugvorhersage einer Art."""

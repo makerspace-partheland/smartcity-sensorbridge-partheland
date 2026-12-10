@@ -53,20 +53,33 @@ def test_eligible_stable_versions_requires_all_files_to_reach_minimum_age() -> N
     assert eligible == []
 
 
-def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("newer_paho", "paho_error"),
+    [
+        ("2.1.0", None),
+        ("2.2.0", "unterschiedliche Paho-Versionen"),
+        (None, "keine eindeutige Paho-Version"),
+    ],
+)
+def test_update_uses_the_paho_pin_shared_by_supported_ha_releases(
+    monkeypatch, tmp_path, newer_paho, paho_error
+):
     package = "pytest-homeassistant"
     old = [release_file("2000-01-01T00:00:00Z")]
     recent = [release_file(datetime.now(timezone.utc).isoformat())]
     fresh = [release_file("2999-01-01T00:00:00Z")]
+    newer_dependencies = ["homeassistant==2026.11.2"]
+    if newer_paho is not None:
+        newer_dependencies.append(f"paho-mqtt=={newer_paho}")
     responses = {
         f"https://pypi.org/pypi/{package}/json": {
             "releases": {"2026.11.1": old, "2026.11.2": recent, "2026.11.3": fresh},
         },
         f"https://pypi.org/pypi/{package}/2026.11.1/json": {
-            "info": {"requires_dist": ["homeassistant==2026.11.1", "paho-mqtt==2.1.0"]},
+            "info": {"requires_dist": ["homeassistant==2026.11.1"]},
         },
         f"https://pypi.org/pypi/{package}/2026.11.2/json": {
-            "info": {"requires_dist": ["homeassistant==2026.11.2", "paho-mqtt==2.1.0"]},
+            "info": {"requires_dist": newer_dependencies},
         },
         "https://pypi.org/pypi/homeassistant/json": {
             "releases": {"2026.11.1": old, "2026.11.2": recent, "2026.11.3": fresh},
@@ -83,6 +96,12 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
         "https://pypi.org/pypi/paho-mqtt/json": {
             "releases": {"2.1.0": old, "2.2.0": old},
         },
+        ("https://raw.githubusercontent.com/home-assistant/core/2026.11.1/"
+         "homeassistant/package_constraints.txt"):
+            "paho-mqtt==2.1.0\n",
+        ("https://raw.githubusercontent.com/home-assistant/core/2026.11.2/"
+         "homeassistant/package_constraints.txt"):
+            f"paho-mqtt=={newer_paho}\n" if newer_paho else "",
     }
 
     def urlopen(url, *, timeout):
@@ -93,9 +112,10 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
     monkeypatch.chdir(tmp_path)
     requirements = tmp_path / "requirements_test.txt"
     requirements.write_text(
-        f"homeassistant >= 2026.9.3\n{package} >= 2026.11.0\n",
+        f"homeassistant >= 2026.9.3\n{package} >= 2026.11.0\npaho-mqtt==2.1.0\n",
         encoding="utf-8",
     )
+    (tmp_path / "requirements.txt").write_text("paho-mqtt==2.1.0\n", encoding="utf-8")
     readme = tmp_path / "README.md"
     readme.write_text(
         "- Python 3.13.2 oder neuer\n- Home Assistant 2026.9.3 oder neuer\n\n"
@@ -105,7 +125,7 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
 
     manifest = tmp_path / UPDATE_REQUIREMENTS.MANIFEST_PATH
     manifest.parent.mkdir(parents=True)
-    original_manifest = '{"requirements": ["paho-mqtt>=2.1.0"], "version": "1.6.2"}\n'
+    original_manifest = '{"requirements": ["paho-mqtt==2.1.0"], "version": "1.6.2"}\n'
     manifest.write_text(original_manifest, encoding="utf-8")
 
     marketplace = tmp_path / "hacs.json"
@@ -115,9 +135,10 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
     assert UPDATE_REQUIREMENTS.fetch_pytest_ha_version() == "2026.11.2"
     assert UPDATE_REQUIREMENTS.main("2026.11.1") == 0
     assert requirements.read_text() == (
-        f"homeassistant >= 2026.11.1\n{package} >= 2026.11.1\n"
+        f"homeassistant >= 2026.11.1\n{package} >= 2026.11.1\npaho-mqtt==2.1.0\n"
     )
     assert manifest.read_text(encoding="utf-8") == original_manifest
+    assert (tmp_path / "requirements.txt").read_text() == "paho-mqtt==2.1.0\n"
     assert "Python 3.14.2 oder neuer" in readme.read_text()
     assert "Home Assistant 2026.11.1 oder neuer" in readme.read_text()
     assert "Zuletzt erfolgreich getestet mit Home Assistant 2026.11.1." in readme.read_text()
@@ -125,6 +146,14 @@ def test_update_uses_verified_test_stack_even_when_a_newer_pair_is_available(mon
     before = (requirements.read_bytes(), readme.read_bytes(), marketplace.read_bytes())
     assert UPDATE_REQUIREMENTS.main("2026.11.1") == 0
     assert before == (requirements.read_bytes(), readme.read_bytes(), marketplace.read_bytes())
+
+    if paho_error:
+        with pytest.raises(SystemExit, match=paho_error):
+            UPDATE_REQUIREMENTS.main("2026.11.2")
+        assert before == (requirements.read_bytes(), readme.read_bytes(), marketplace.read_bytes())
+        assert manifest.read_text(encoding="utf-8") == original_manifest
+        assert (tmp_path / "requirements.txt").read_text() == "paho-mqtt==2.1.0\n"
+        return
 
     assert UPDATE_REQUIREMENTS.main("2026.11.2") == 0
     assert "Home Assistant 2026.11.1 oder neuer" in readme.read_text()

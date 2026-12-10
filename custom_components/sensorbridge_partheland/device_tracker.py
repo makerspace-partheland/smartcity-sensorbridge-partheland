@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import slugify
 
 from .const import CONF_SELECTED_DEVICES, DOMAIN, MANUFACTURER
-from .runtime import SensorBridgeConfigEntry
+from .runtime import SensorBridgeConfigEntry, entry_settings
 
 
 async def async_setup_entry(
@@ -24,7 +24,7 @@ async def async_setup_entry(
     config_service = entry.runtime_data.config_service
     trackers: list[SensorBridgeStationTracker] = []
 
-    for device_id in entry.data.get(CONF_SELECTED_DEVICES, []):
+    for device_id in entry_settings(entry).get(CONF_SELECTED_DEVICES, []):
         device = await config_service.get_device_by_id(device_id)
         if not device or not _has_valid_coordinates(device):
             continue

@@ -4,33 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-import logging
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientError, ClientTimeout
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
     UnitOfPrecipitationDepth,
     UnitOfSpeed,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
@@ -38,16 +29,13 @@ from .const import (
     GEOBOX_BRANDIS_URL,
 )
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .coordinator import GeoBoxBrandisCoordinator
 
 _BERLIN = ZoneInfo("Europe/Berlin")
-_STATION_ID = "01038"
+GEOBOX_BRANDIS_STATION_ID = "01038"
 _STALE_AFTER = timedelta(hours=3)
 _FUTURE_TOLERANCE = timedelta(minutes=15)
-_OUT_FIELDS = (
-    "de_id,de_label,de_lng,de_lat,de_datetime,de_ta200,de_prec,"
-    "de_prec_sum,de_rh200,de_gr200,de_wv200"
-)
 
 
 class GeoBoxDataError(ValueError):
@@ -73,7 +61,7 @@ def parse_geobox_brandis(
     )
     if (
         not isinstance(attributes, dict)
-        or attributes.get("de_id") != _STATION_ID
+        or attributes.get("de_id") != GEOBOX_BRANDIS_STATION_ID
     ):
         raise GeoBoxDataError("GeoBox-Station 01038 fehlt")
 
@@ -139,7 +127,7 @@ def parse_geobox_brandis(
         raise GeoBoxDataError("GeoBox-Luftfeuchte ist ungültig")
 
     return {
-        "station_id": _STATION_ID,
+        "station_id": GEOBOX_BRANDIS_STATION_ID,
         "label": label.strip(),
         "latitude": latitude,
         "longitude": longitude,
@@ -172,60 +160,6 @@ def _optional_nonnegative(value: Any, label: str) -> float | None:
     if parsed is not None and parsed < 0:
         raise GeoBoxDataError(f"GeoBox-{label} ist ungültig")
     return parsed
-
-
-class GeoBoxBrandisCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Lädt die öffentliche GeoBox-Station Brandis unabhängig von MQTT."""
-
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            name="GeoBox Agrarwetter Brandis",
-            update_interval=timedelta(minutes=15),
-            config_entry=entry,
-            always_update=False,
-        )
-        self._etag: str | None = None
-        self._payload: Any = None
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        headers = {"If-None-Match": self._etag} if self._etag else {}
-        try:
-            session = async_get_clientsession(self.hass)
-            async with session.get(
-                GEOBOX_BRANDIS_URL,
-                headers=headers,
-                params={
-                    "where": f"de_id='{_STATION_ID}'",
-                    "outFields": _OUT_FIELDS,
-                    "returnGeometry": "false",
-                    "f": "json",
-                },
-                timeout=ClientTimeout(total=15),
-            ) as response:
-                if response.status == 304:
-                    if self._payload is None:
-                        raise GeoBoxDataError(
-                            "GeoBox-Antwort 304 ohne Cache"
-                        )
-                    return parse_geobox_brandis(self._payload)
-                response.raise_for_status()
-                payload = await response.json(content_type=None)
-                etag = response.headers.get("ETag")
-            parsed = parse_geobox_brandis(payload)
-            self._payload = payload
-            self._etag = etag
-            return parsed
-        except (
-            ClientError,
-            TimeoutError,
-            GeoBoxDataError,
-            ValueError,
-        ) as err:
-            raise UpdateFailed(
-                f"GeoBox-Station Brandis konnte nicht geladen werden: {err}"
-            ) from err
 
 
 @dataclass(frozen=True)
@@ -293,7 +227,7 @@ def create_geobox_entities(
 
 
 class GeoBoxBrandisSensor(
-    CoordinatorEntity[GeoBoxBrandisCoordinator],
+    CoordinatorEntity["GeoBoxBrandisCoordinator"],
     SensorEntity,
 ):
     """Messwert der öffentlichen GeoBox-Station Brandis."""

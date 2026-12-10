@@ -1,4 +1,21 @@
 {
+  "exceptions": {
+    "translation_entry_not_loaded": {
+      "message": "A SensorBridge entry must be loaded to run translation diagnostics."
+    },
+    "translation_lookup_failed": {
+      "message": "Could not load translations: {reason}"
+    },
+    "no_registered_sensors": {
+      "message": "At least one SensorBridge sensor must be registered to check translations."
+    },
+    "missing_sensor_translations": {
+      "message": "The following sensors have no translated name for {language}: {entities}"
+    },
+    "translation_file_failed": {
+      "message": "The bundled German translation file could not be read or parsed: {reason}"
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -8,22 +25,39 @@
           "all_devices": "Show all measurement sources"
         }
       },
+      "catalog_unavailable": {
+        "title": "Measurement station catalog unavailable",
+        "menu_options": {
+          "retry_catalog": "Reload catalog",
+          "all_devices": "Select available medians"
+        }
+      },
       "search": {
         "title": "Search measurement sources",
         "description": "Search by place, name, ID, or type. Currently selected: {selected_count}.",
         "data": {
           "search_term": "Search term"
+        },
+        "data_description": {
+          "search_term": "You can enter just part of the name or ID."
         }
       },
       "device_selection": {
         "title": "Select measurement sources",
-        "description": "{result_count} measurement sources · {selected_count} selected. Selections outside this list remain selected.",
+        "description": "You can select more than one of the {result_count} measurement sources. Total selected: {selected_count}. Searching again keeps your selections.",
         "data": {
           "stations": "senseBox",
           "water_level": "Water level",
           "temperature_moisture": "Temperature and moisture",
           "other": "Other measurement sources",
           "selected_median_entities": "Medians"
+        },
+        "data_description": {
+          "stations": "Select senseBox:home stations to get environmental readings from individual sites.",
+          "water_level": "Select stations that report water level or water depth.",
+          "temperature_moisture": "Select temperature stations, soil sensors, or leaf sensors.",
+          "other": "This list contains sources that do not fit the other device groups, such as previously selected sources with an unknown type.",
+          "selected_median_entities": "Each median combines readings for a town, a village, or all of Partheland."
         }
       },
       "selection_menu": {
@@ -54,6 +88,8 @@
     },
     "error": {
       "cannot_connect": "The measurement source catalog could not be loaded",
+      "mqtt_connection_failed": "Could not verify the connection to the MQTT broker. Check that Home Assistant can reach it and try again.",
+      "mqtt_subscription_failed": "Could not subscribe to all selected data sources over MQTT. Check your selection and try again.",
       "keine_treffer": "No matching measurement sources found",
       "unknown": "Unexpected error",
       "mindestens_eine_auswahl": "Please select at least one measurement source",
@@ -80,17 +116,27 @@
         "description": "Search by place, name, ID, or type. Currently selected: {selected_count}.",
         "data": {
           "search_term": "Search term"
+        },
+        "data_description": {
+          "search_term": "You can enter just part of the name or ID."
         }
       },
       "device_selection": {
         "title": "Select measurement sources",
-        "description": "{result_count} measurement sources · {selected_count} selected. Selections outside this list remain selected.",
+        "description": "You can select more than one of the {result_count} measurement sources. Total selected: {selected_count}. Searching again keeps your selections.",
         "data": {
           "stations": "senseBox",
           "water_level": "Water level",
           "temperature_moisture": "Temperature and moisture",
           "other": "Other measurement sources",
           "selected_median_entities": "Medians"
+        },
+        "data_description": {
+          "stations": "Select senseBox:home stations to get environmental readings from individual sites.",
+          "water_level": "Select stations that report water level or water depth.",
+          "temperature_moisture": "Select temperature stations, soil sensors, or leaf sensors.",
+          "other": "This list contains sources that do not fit the other device groups, such as previously selected sources with an unknown type.",
+          "selected_median_entities": "Each median combines readings for a town, a village, or all of Partheland."
         }
       },
       "selection_menu": {
