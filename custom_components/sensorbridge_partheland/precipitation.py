@@ -246,7 +246,8 @@ class DwdPrecipitationSensor(
     def last_reset(self) -> datetime | None:
         if self._period != "today" or not self.coordinator.data:
             return None
-        return self.coordinator.data["last_reset"]
+        last_reset = self.coordinator.data.get("last_reset")
+        return last_reset if isinstance(last_reset, datetime) else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

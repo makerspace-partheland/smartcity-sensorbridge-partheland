@@ -96,9 +96,11 @@ logger:
 
 Der Marketplace zeigt neue Versionen unter **Einstellungen** → **Updates** an. Nach einem Update ist ein Neustart nötig.
 
+Bei ortsfesten Messstellen stehen Breitengrad und Längengrad jetzt als Attribute der Diagnoseentität **Gerätestatus** zur Verfügung. Beim Update entfernt SensorBridge den bisherigen Standort-Tracker der Messstelle. Wähle für eine Kartenansicht den Gerätestatus der Messstelle aus. Automationen, die beim Betreten oder Verlassen einer Zone auslösen oder die Anwesenheit des alten Trackers prüfen, müssen überarbeitet werden. Der Gerätestatus beschreibt die Datenübertragung der Station.
+
 Zuletzt erfolgreich getestet mit Home Assistant 2026.12.0.
 
-Bei manueller Installation muss die aktuelle Version heruntergeladen und über die vorhandenen Dateien kopiert werden.
+Bei manueller Installation den Ordner `custom_components/sensorbridge_partheland` vollständig durch den gleichnamigen Ordner der neuen Version ersetzen. Anschließend Home Assistant neu starten. Die Auswahl der Messstellen bleibt erhalten.
 
 ## Unterstützung
 

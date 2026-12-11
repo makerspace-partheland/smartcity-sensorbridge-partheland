@@ -68,6 +68,37 @@ async def test_specialized_raw_fields_are_mapped_to_api_names(hass):
     assert parsed["sensor_data"] == {"soil_temperature": 12.4}
 
 
+async def test_water_level_uses_the_ingested_millimeter_value_and_converts_to_centimeter(
+    hass,
+):
+    service = _config_service("WaterLevel", ["water_level"])
+    service.get_canonical_sensor_name = AsyncMock(
+        side_effect=lambda field: field
+    )
+    service.load_config = AsyncMock(
+        return_value={
+            "field_mapping": {
+                "unit_conversions": {
+                    "water_level": {
+                        "from_unit": "mm",
+                        "to_unit": "cm",
+                        "conversion_factor": 0.1,
+                    }
+                }
+            }
+        }
+    )
+    parser = ParserService(hass, service)
+
+    parsed = await parser.parse_message(
+        "sensoren/LDDS75_Naunhof_1",
+        '{"fields":{"distance":1334,"distance_to_ground":1820,'
+        '"water_level":486,"latitude":51.2850054,"rssi":-111}}',
+    )
+
+    assert parsed["sensor_data"] == {"water_level": 48.6}
+
+
 async def test_parse_message_parses_json_exactly_once(hass, mocker):
     parser = ParserService(
         hass,

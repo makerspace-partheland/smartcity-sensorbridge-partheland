@@ -44,7 +44,7 @@
       },
       "device_selection": {
         "title": "Select measurement sources",
-        "description": "You can select more than one of the {result_count} measurement sources. Total selected: {selected_count}. Searching again keeps your selections.",
+        "description": "You can select more than one of the {result_count} measurement sources. The selection lists are searchable.",
         "data": {
           "stations": "senseBox",
           "water_level": "Water level",
@@ -123,20 +123,29 @@
       },
       "device_selection": {
         "title": "Select measurement sources",
-        "description": "You can select more than one of the {result_count} measurement sources. Total selected: {selected_count}. Searching again keeps your selections.",
+        "description": "You can select more than one of the {result_count} measurement sources. The selection lists are searchable.",
+        "submit": "Save",
         "data": {
           "stations": "senseBox",
           "water_level": "Water level",
           "temperature_moisture": "Temperature and moisture",
           "other": "Other measurement sources",
-          "selected_median_entities": "Medians"
+          "selected_median_entities": "Medians",
+          "include_dwd_pollen": "Pollen forecast (DWD, Saxony lowlands)",
+          "include_dwd_precipitation_brandis": "Precipitation (DWD, Brandis)",
+          "include_dwd_precipitation_belgershain": "Precipitation (DWD, Belgershain)",
+          "include_geobox_brandis": "Agricultural weather (GeoBox, Brandis)"
         },
         "data_description": {
           "stations": "Select senseBox:home stations to get environmental readings from individual sites.",
           "water_level": "Select stations that report water level or water depth.",
           "temperature_moisture": "Select temperature stations, soil sensors, or leaf sensors.",
           "other": "This list contains sources that do not fit the other device groups, such as previously selected sources with an unknown type.",
-          "selected_median_entities": "Each median combines readings for a town, a village, or all of Partheland."
+          "selected_median_entities": "Each median combines readings for a town, a village, or all of Partheland.",
+          "include_dwd_pollen": "Risk index for eight pollen species today, tomorrow, and the day after tomorrow.",
+          "include_dwd_precipitation_brandis": "Precipitation during the last hour and the current day.",
+          "include_dwd_precipitation_belgershain": "Precipitation during the last hour and the current day.",
+          "include_geobox_brandis": "Air temperature, humidity, precipitation, solar radiation, and wind speed."
         }
       },
       "selection_menu": {
@@ -173,13 +182,10 @@
     }
   },
   "entity": {
-    "device_tracker": {
-      "location": {
-        "name": "Location",
+    "sensor": {
+      "legacy_device_meta": {
+        "name": "Device status",
         "state_attributes": {
-          "measurement_source_id": {
-            "name": "Measurement source ID"
-          },
           "api_id": {
             "name": "API ID"
           },
@@ -209,11 +215,39 @@
           },
           "open_sense_map_url": {
             "name": "openSenseMap"
+          },
+          "catalog_last_seen": {
+            "name": "Last catalog report"
+          },
+          "latitude": {
+            "name": "Latitude"
+          },
+          "longitude": {
+            "name": "Longitude"
+          },
+          "device_id": {
+            "name": "Device ID"
+          },
+          "device_name": {
+            "name": "Device name"
+          },
+          "topic_pattern": {
+            "name": "Topic"
+          },
+          "sensors": {
+            "name": "Sensors"
+          },
+          "sensors_count": {
+            "name": "Sensor count"
+          },
+          "mqtt_connected": {
+            "name": "MQTT connected"
+          },
+          "inactivity_threshold_minutes": {
+            "name": "Inactivity threshold (minutes)"
           }
         }
-      }
-    },
-    "sensor": {
+      },
       "legacy_beleuchtungsstaerke": {
         "name": "Illuminance"
       },
@@ -321,6 +355,9 @@
       },
       "water_temperature": {
         "name": "Water Temperature"
+      },
+      "water_depth": {
+        "name": "Water Depth"
       },
       "air_temperature": {
         "name": "Air Temperature"

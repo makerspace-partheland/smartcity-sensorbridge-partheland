@@ -162,7 +162,14 @@ class DwdPollenSensor(
         data = self.coordinator.data
         if not data:
             return None
-        return data["species"][self._species_key]["today"]
+        species = data.get("species")
+        if not isinstance(species, dict):
+            return None
+        forecast = species.get(self._species_key)
+        if not isinstance(forecast, dict):
+            return None
+        value = forecast.get("today")
+        return value if isinstance(value, str) else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

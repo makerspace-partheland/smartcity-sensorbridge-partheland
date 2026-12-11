@@ -44,7 +44,7 @@
       },
       "device_selection": {
         "title": "Messquellen auswählen",
-        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Insgesamt ausgewählt: {selected_count}. Eine weitere Suche behält die bisherige Auswahl bei.",
+        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Die Auswahllisten lassen sich durchsuchen.",
         "data": {
           "stations": "senseBox",
           "water_level": "Wasserstand",
@@ -123,20 +123,29 @@
       },
       "device_selection": {
         "title": "Messquellen auswählen",
-        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Insgesamt ausgewählt: {selected_count}. Eine weitere Suche behält die bisherige Auswahl bei.",
+        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Die Auswahllisten lassen sich durchsuchen.",
+        "submit": "Speichern",
         "data": {
           "stations": "senseBox",
           "water_level": "Wasserstand",
           "temperature_moisture": "Temperatur und Feuchte",
           "other": "Weitere Messquellen",
-          "selected_median_entities": "Mediane"
+          "selected_median_entities": "Mediane",
+          "include_dwd_pollen": "Pollenflug (DWD, Tiefland Sachsen)",
+          "include_dwd_precipitation_brandis": "Niederschlag (DWD, Brandis)",
+          "include_dwd_precipitation_belgershain": "Niederschlag (DWD, Belgershain)",
+          "include_geobox_brandis": "Agrarwetter (GeoBox, Brandis)"
         },
         "data_description": {
           "stations": "Wähle senseBox:home-Stationen für die Umweltmesswerte einzelner Standorte.",
           "water_level": "Wähle Messstellen für Wasserstand oder Wassertiefe.",
           "temperature_moisture": "Wähle Temperaturmessstellen sowie Boden- und Blattsensoren.",
           "other": "Hier stehen Messquellen ohne passende Gerätegruppe, etwa bereits ausgewählte Quellen mit unbekanntem Typ.",
-          "selected_median_entities": "Jeder Median fasst Messwerte für einen Ort oder das gesamte Partheland zusammen."
+          "selected_median_entities": "Jeder Median fasst Messwerte für einen Ort oder das gesamte Partheland zusammen.",
+          "include_dwd_pollen": "Gefahrenindex für acht Pollenarten, heute, morgen und übermorgen.",
+          "include_dwd_precipitation_brandis": "Niederschlag der letzten Stunde und des heutigen Tages.",
+          "include_dwd_precipitation_belgershain": "Niederschlag der letzten Stunde und des heutigen Tages.",
+          "include_geobox_brandis": "Lufttemperatur, Luftfeuchte, Niederschlag, Globalstrahlung und Windgeschwindigkeit."
         }
       },
       "selection_menu": {
@@ -173,46 +182,6 @@
     }
   },
   "entity": {
-    "device_tracker": {
-      "location": {
-        "name": "Standort",
-        "state_attributes": {
-          "measurement_source_id": {
-            "name": "Messquellen-ID"
-          },
-          "api_id": {
-            "name": "API-ID"
-          },
-          "api_type": {
-            "name": "API-Typ"
-          },
-          "device_type": {
-            "name": "Messquellentyp"
-          },
-          "status": {
-            "name": "Datenstatus"
-          },
-          "last_seen": {
-            "name": "Zuletzt gesehen"
-          },
-          "operational_status": {
-            "name": "Betriebsstatus"
-          },
-          "active": {
-            "name": "Aktiv"
-          },
-          "location_type": {
-            "name": "Standorttyp"
-          },
-          "makerspace_url": {
-            "name": "Makerspace-Dashboard"
-          },
-          "open_sense_map_url": {
-            "name": "openSenseMap"
-          }
-        }
-      }
-    },
     "sensor": {
       "legacy_device_meta": {
         "name": "Gerätestatus",
@@ -243,6 +212,39 @@
           },
           "last_seen": {
             "name": "Zuletzt gesehen"
+          },
+          "api_id": {
+            "name": "API-ID"
+          },
+          "api_type": {
+            "name": "API-Typ"
+          },
+          "status": {
+            "name": "Datenstatus"
+          },
+          "catalog_last_seen": {
+            "name": "Letzte Meldung im Katalog"
+          },
+          "operational_status": {
+            "name": "Betriebsstatus"
+          },
+          "active": {
+            "name": "Aktiv"
+          },
+          "location_type": {
+            "name": "Standorttyp"
+          },
+          "makerspace_url": {
+            "name": "Makerspace-Dashboard"
+          },
+          "open_sense_map_url": {
+            "name": "openSenseMap"
+          },
+          "latitude": {
+            "name": "Breitengrad"
+          },
+          "longitude": {
+            "name": "Längengrad"
           }
         }
       },
@@ -354,6 +356,9 @@
       "water_temperature": {
         "name": "Wassertemperatur"
       },
+      "water_depth": {
+        "name": "Wassertiefe"
+      },
       "air_temperature": {
         "name": "Lufttemperatur"
       },
@@ -387,21 +392,11 @@
           "high": "hoch"
         },
         "state_attributes": {
-          "level_raw": {
-            "name": "DWD-Stufe heute"
-          },
-          "tomorrow": {
-            "name": "DWD-Stufe morgen"
-          },
-          "day_after_tomorrow": {
-            "name": "DWD-Stufe übermorgen"
-          },
-          "last_update": {
-            "name": "Stand der Vorhersage"
-          },
-          "next_update": {
-            "name": "Nächste Vorhersage"
-          }
+          "level_raw": {"name": "DWD-Stufe heute"},
+          "tomorrow": {"name": "DWD-Stufe morgen"},
+          "day_after_tomorrow": {"name": "DWD-Stufe übermorgen"},
+          "last_update": {"name": "Stand der Vorhersage"},
+          "next_update": {"name": "Nächste Vorhersage"}
         }
       },
       "pollen_alder": {

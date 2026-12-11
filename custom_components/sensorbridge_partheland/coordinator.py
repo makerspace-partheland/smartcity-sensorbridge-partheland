@@ -6,6 +6,7 @@ HA 2025 Compliant - Reine Orchestrierung
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
@@ -15,6 +16,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.debounce import Debouncer
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .mqtt_service import MQTTConnectionError, MQTTSubscriptionError
@@ -49,6 +51,8 @@ _GEOBOX_OUT_FIELDS = (
     "de_id,de_label,de_lng,de_lat,de_datetime,de_ta200,de_prec,"
     "de_prec_sum,de_rh200,de_gr200,de_wv200"
 )
+_MQTT_STATE_STORE_VERSION = 1
+_MQTT_STATE_SAVE_DELAY = 30
 
 
 async def async_selected_topics(
@@ -121,6 +125,14 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         self._entities: Dict[str, Dict[str, Any]] = {}
         self._mqtt_topics: List[str] = []
         self._device_last_seen: Dict[str, float] = {}
+        self._device_received_at: Dict[str, float] = {}
+        self._mqtt_state_store = Store[dict[str, Any]](
+            hass,
+            _MQTT_STATE_STORE_VERSION,
+            f"{self.entry.domain}.{entry.entry_id}.mqtt_state",
+        )
+        self._mqtt_state_dirty = False
+        self._mqtt_state_save_scheduled = False
         self._stale_after_seconds: int = 300
         self._default_stale_seconds: int = 300
         self._per_type_stale: Dict[str, int] = {}
@@ -168,6 +180,8 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
             except Exception:
                 self._per_type_stale = {}
                 self._per_device_stale = {}
+
+            await self._async_restore_mqtt_state()
 
             # Auf MQTT Connect/Disconnect Events reagieren, um UI-Update zu triggern
             if not self._mqtt_unsubs:
@@ -237,6 +251,11 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 remaining_unsubs.append(unsub)
         self._mqtt_unsubs = remaining_unsubs
 
+        try:
+            await self._async_save_mqtt_state()
+        except Exception as err:
+            errors.append(err)
+
         if errors:
             shutdown_error = RuntimeError(
                 f"Coordinator-Shutdown unvollständig ({len(errors)} Fehler)"
@@ -257,10 +276,18 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
             _LOGGER.debug("Aktualisiere Sensordaten für Gerät %s", device_id)
             
             # Daten speichern
-            self._sensor_data[device_id] = sensor_data
+            self._sensor_data[device_id] = dict(sensor_data)
 
             # Last seen aktualisieren (monotonic, robust gegen Zeitänderungen)
             self._device_last_seen[device_id] = time.monotonic()
+            self._device_received_at[device_id] = time.time()
+            self._mqtt_state_dirty = True
+            if not self._mqtt_state_save_scheduled:
+                self._mqtt_state_save_scheduled = True
+                self._mqtt_state_store.async_delay_save(
+                    self._serialize_mqtt_state,
+                    _MQTT_STATE_SAVE_DELAY,
+                )
             
             # Entities erstellen/aktualisieren
             entities = await self.entity_factory.create_entities_for_device(device_id, sensor_data)
@@ -368,6 +395,114 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
             return self._per_type_stale[device_type.lower()]
         # Default
         return self._default_stale_seconds
+
+    def _selected_source_ids(self) -> set[str]:
+        """Gibt nur die aktuell gewählten MQTT-Quellen zurück."""
+        return set(self.selected_devices) | set(self.selected_median_entities)
+
+    @staticmethod
+    def _is_persistable_value(value: Any) -> bool:
+        """Prüft, ob ein MQTT-Wert verlustfrei als JSON abgelegt werden kann."""
+        if value is None or isinstance(value, (str, bool)):
+            return True
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        )
+
+    def _serialize_mqtt_state(self) -> dict[str, Any]:
+        """Bereitet die letzten echten MQTT-Werte für den HA-Store vor."""
+        self._mqtt_state_save_scheduled = False
+        self._mqtt_state_dirty = False
+        devices: dict[str, dict[str, Any]] = {}
+        for device_id in self._selected_source_ids():
+            data = self._sensor_data.get(device_id)
+            received_at = self._device_received_at.get(device_id)
+            if not data or received_at is None:
+                continue
+            serializable_data = {
+                field: value
+                for field, value in data.items()
+                if isinstance(field, str)
+                and self._is_persistable_value(value)
+            }
+            if serializable_data:
+                devices[device_id] = {
+                    "received_at": received_at,
+                    "data": serializable_data,
+                }
+        return {"devices": devices}
+
+    async def _async_save_mqtt_state(self) -> None:
+        """Schreibt einen offenen MQTT-Stand beim geordneten Abbau sofort."""
+        if not self._mqtt_state_dirty:
+            return
+        try:
+            await self._mqtt_state_store.async_save(self._serialize_mqtt_state())
+        except Exception:
+            self._mqtt_state_dirty = True
+            raise
+
+    async def async_forget_mqtt_state(self, device_id: str) -> None:
+        """Entfernt den gespeicherten Zustand einer abgewählten Messquelle."""
+        self._sensor_data.pop(device_id, None)
+        self._device_last_seen.pop(device_id, None)
+        self._device_received_at.pop(device_id, None)
+        self._mqtt_state_dirty = True
+        await self._async_save_mqtt_state()
+
+    async def _async_restore_mqtt_state(self) -> None:
+        """Stellt die letzten MQTT-Werte mit ihrem tatsächlichen Alter wieder her."""
+        try:
+            stored = await self._mqtt_state_store.async_load()
+        except Exception as err:
+            _LOGGER.warning("Der letzte MQTT-Stand konnte nicht gelesen werden: %s", err)
+            return
+        if not isinstance(stored, dict):
+            return
+        devices = stored.get("devices")
+        if not isinstance(devices, dict):
+            return
+
+        now_epoch = time.time()
+        now_monotonic = time.monotonic()
+        needs_prune = False
+        for device_id, saved in devices.items():
+            if (
+                not isinstance(device_id, str)
+                or device_id not in self._selected_source_ids()
+                or not isinstance(saved, dict)
+            ):
+                needs_prune = True
+                continue
+            if device_id in self._sensor_data:
+                continue
+            received_at = saved.get("received_at")
+            data = saved.get("data")
+            if (
+                not isinstance(received_at, (int, float))
+                or isinstance(received_at, bool)
+                or not 0 < received_at <= now_epoch
+                or not isinstance(data, dict)
+            ):
+                needs_prune = True
+                continue
+            restored_data = {
+                field: value
+                for field, value in data.items()
+                if isinstance(field, str)
+                and self._is_persistable_value(value)
+            }
+            if not restored_data:
+                needs_prune = True
+                continue
+            elapsed = now_epoch - received_at
+            self._sensor_data[device_id] = restored_data
+            self._device_received_at[device_id] = float(received_at)
+            self._device_last_seen[device_id] = now_monotonic - elapsed
+        if needs_prune:
+            await self._mqtt_state_store.async_save(self._serialize_mqtt_state())
 
     def _find_representative_entity_id(self, device_id: str) -> Optional[str]:
         """Findet eine beliebige Entity-ID, die zu einem Gerät gehört."""

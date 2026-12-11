@@ -97,8 +97,12 @@ class EntityFactory(EntityFactoryProtocol):
                 self._sensor_categories = await self.config_service.get_sensor_categories()
             
             # Unit und Device-Class bestimmen
-            units = self._field_mapping.get("units", {})
-            device_classes = self._field_mapping.get("device_classes", {})
+            units = self._field_mapping.get("units")
+            device_classes = self._field_mapping.get("device_classes")
+            if not isinstance(units, dict):
+                units = {}
+            if not isinstance(device_classes, dict):
+                device_classes = {}
             
             # Übersetzten Namen
             translated_name = self._sensor_names.get(
@@ -106,10 +110,14 @@ class EntityFactory(EntityFactoryProtocol):
             )
             
             # Device-Class bestimmen
-            device_class = device_classes.get(sensor_name)
+            raw_device_class = device_classes.get(sensor_name)
+            device_class = (
+                raw_device_class if isinstance(raw_device_class, str) else None
+            )
             
             # Unit bestimmen
-            unit = units.get(sensor_name)
+            raw_unit = units.get(sensor_name)
+            unit = raw_unit if isinstance(raw_unit, str) else None
             
             # Icon bestimmen basierend auf Sensor-Kategorie
             icon = await self._get_sensor_icon(sensor_name, device_class)
@@ -207,4 +215,4 @@ class EntityFactory(EntityFactoryProtocol):
                 _LOGGER.error("Erforderliches Feld fehlt in Entity-Konfiguration: %s", field)
                 return False
         
-        return True 
+        return True

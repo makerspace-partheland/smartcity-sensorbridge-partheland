@@ -17,10 +17,12 @@ from custom_components.sensorbridge_partheland import (
     _async_retry_pending_runtime_shutdown,
     _async_schedule_pending_runtime_cleanup,
     _async_start_supplemental_source,
+    async_remove_config_entry_device,
     async_setup_entry,
     async_unload_entry,
 )
 from custom_components.sensorbridge_partheland.const import (
+    CONF_SELECTED_DEVICES,
     CONF_INCLUDE_DWD_POLLEN,
     CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN,
     CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS,
@@ -338,7 +340,9 @@ async def test_platform_unload_is_retried_before_failed_unload(hass, mocker):
     assert await async_unload_entry(hass, entry) is True
 
     assert unload_platform.await_count == len(PLATFORMS) + 1
-    assert platform_attempts[str(PLATFORMS[0])] == 1
+    assert all(
+        platform_attempts[str(platform)] == 1 for platform in PLATFORMS[:-1]
+    )
     assert platform_attempts[str(PLATFORMS[-1])] == 2
     coordinator.async_shutdown.assert_awaited_once_with()
     assert entry.runtime_data is None
@@ -681,6 +685,9 @@ async def test_coordinator_shutdown_retries_only_failed_steps(mocker):
     coordinator = object.__new__(SensorBridgeCoordinator)
     coordinator._base_shutdown_complete = False
     coordinator._mqtt_disconnect_complete = False
+    coordinator._mqtt_state_dirty = False
+    coordinator._mqtt_state_save_scheduled = False
+    coordinator._async_save_mqtt_state = AsyncMock()
     coordinator._mqtt_topics = ["topic/a"]
     successful_unsub = Mock()
     retrying_unsub = Mock(
@@ -712,6 +719,38 @@ async def test_coordinator_shutdown_retries_only_failed_steps(mocker):
     assert retrying_unsub.call_count == 2
     assert coordinator._mqtt_topics == []
     assert coordinator._mqtt_unsubs == []
+
+
+async def test_removing_a_selected_device_forgets_its_mqtt_state(hass, mocker):
+    coordinator = Mock(async_forget_mqtt_state=AsyncMock())
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SELECTED_DEVICES: ["device-a"]},
+    )
+    entry.add_to_hass(hass)
+    entry.runtime_data = SensorBridgeRuntimeData(
+        config_service=Mock(),
+        coordinator=coordinator,
+        supplemental_coordinators={},
+    )
+    device_entry = Mock(
+        id="device-registry-id",
+        identifiers={(DOMAIN, "device-a")},
+    )
+    entity_registry = Mock(entities={})
+    device_registry = Mock()
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.er.async_get",
+        return_value=entity_registry,
+    )
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.dr.async_get",
+        return_value=device_registry,
+    )
+
+    assert await async_remove_config_entry_device(hass, entry, device_entry)
+
+    coordinator.async_forget_mqtt_state.assert_awaited_once_with("device-a")
 
 
 async def test_coordinator_preserves_unexpected_start_error():

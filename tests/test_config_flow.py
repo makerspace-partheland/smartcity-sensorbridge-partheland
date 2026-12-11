@@ -904,20 +904,18 @@ async def test_user_flow_groups_unknown_types_as_other_measurement_sources(
     assert other_values == {"unknown_measurement_source"}
 
 
-def test_option_labels_wrap_ids_and_use_singular_sensor_text():
-    item_id = "uninterruptedidentifier123456789"
-    label = _option_label(
-        {
-            "id": item_id,
-            "name": item_id,
-            "sensors": ["temperature"],
-        },
-        "Sensor",
-        "Sensoren",
-    )
-
-    assert "\u200b" in label
-    assert label.replace("\u200b", "") == f"{item_id} (1 Sensor)"
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ({"id": "Ammelshain_Nr1", "name": "Ammelshain", "sensors": ["a", "b"]},
+         "Ammelshain (2 Sensoren)"),
+        ({"id": "LDDS75_Naunhof_1", "name": "Parthe 1", "sensors": ["water_level"]},
+         "Parthe 1 (1 Sensor)"),
+        ({"id": "station_ohne_namen", "sensors": []}, "station_ohne_namen (0 Sensoren)"),
+    ],
+)
+def test_option_labels_show_one_name_and_the_sensor_count(item, expected):
+    assert _option_label(item, "Sensor", "Sensoren") == expected
 
 
 @pytest.mark.parametrize("selected_station", ["Naunhof_Nr1", "Naunhof_Nr2"])
@@ -952,23 +950,15 @@ async def test_options_flow_sync_entry(
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert result["type"] == FlowResultType.MENU
-    assert result["step_id"] == "init"
-
-    await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        {"next_step_id": "search"},
-    )
-    await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_SEARCH_TERM: f"Nr {selected_station[-1]}"}
-    )
-    result2 = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"stations": [selected_station]}
-    )
-    assert result2["type"] == FlowResultType.MENU
+    confirmation = result
+    assert confirmation["type"] == FlowResultType.FORM
+    assert confirmation["step_id"] == "device_selection"
+    assert confirmation["last_step"] is True
+    assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1"]
 
     result3 = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
+        result["flow_id"],
+        {"stations": sorted({"Naunhof_Nr1", selected_station})},
     )
     assert result3["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
@@ -1015,18 +1005,15 @@ async def test_options_flow_adds_pollen_without_changing_existing_selection(
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert result["menu_options"] == ["search", "all_devices", "extras"]
+    assert result["type"] == FlowResultType.FORM
+    assert result["step_id"] == "device_selection"
+    assert result["last_step"] is True
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "extras"}
-    )
-    schema_key = next(iter(result["data_schema"].schema))
-    assert schema_key.default() is False
-
-    await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_INCLUDE_DWD_POLLEN: True}
-    )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
+        result["flow_id"],
+        {
+            "stations": ["Naunhof_Nr1"],
+            CONF_INCLUDE_DWD_POLLEN: True,
+        },
     )
 
     assert result["type"] == FlowResultType.CREATE_ENTRY
@@ -1077,10 +1064,13 @@ async def test_http_config_flow_happy_path(
         CONF_SELECTED_MEDIAN_ENTITIES,
     }
     assert all(field["selector"]["select"]["multiple"] for field in fields.values())
-    assert {
-        option["value"]
-        for option in fields["water_level"]["selector"]["select"]["options"]
-    } == {"PEGEL_001"}
+    options = fields["water_level"]["selector"]["select"]["options"]
+    assert options == [{"value": "PEGEL_001", "label": "Pegel Kleinpösna (1 Sensor)"}]
+    expected_count = sum(
+        len(field["selector"]["select"]["options"]) for field in fields.values()
+    )
+    assert data["description_placeholders"]["result_count"] == str(expected_count)
+
 
 
 async def test_http_parallel_config_dialogs_can_only_create_one_entry(
@@ -1499,11 +1489,6 @@ async def test_options_flow_keeps_filtered_existing_device(
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert result["type"] == FlowResultType.MENU
-    await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        {"next_step_id": "all_devices"},
-    )
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
         {
@@ -1511,11 +1496,6 @@ async def test_options_flow_keeps_filtered_existing_device(
             CONF_SELECTED_MEDIAN_ENTITIES: ["median_removed"],
         },
     )
-    assert result["type"] == FlowResultType.MENU
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
-    )
-
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_SELECTED_DEVICES] == ["planned_existing"]
     assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_removed"]
@@ -1626,9 +1606,6 @@ async def test_options_flow_existing_offline_uses_stored_sensor_counts(
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "all_devices"}
-    )
     station_key, station_selector = next(
         (key, selector)
         for key, selector in result["data_schema"].schema.items()
@@ -1648,10 +1625,6 @@ async def test_options_flow_existing_offline_uses_stored_sensor_counts(
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"stations": list(stored_metadata)}
     )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
-    )
-
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_SELECTED_DEVICES] == sorted(stored_metadata)
     for device_id in expected_sensors:
@@ -1691,20 +1664,13 @@ async def test_options_flow_removes_only_intentionally_deselected_device(
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "all_devices"}
-    )
-    await hass.config_entries.options.async_configure(
+    result = await hass.config_entries.options.async_configure(
         result["flow_id"],
         {
             "stations": ["Naunhof_Nr2"],
             CONF_SELECTED_MEDIAN_ENTITIES: [],
         },
     )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
-    )
-
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr2"]
     assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == []
@@ -1769,11 +1735,6 @@ async def test_options_flow_api_failure_does_not_change_entry(
             CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
         },
     )
-    assert result["type"] == FlowResultType.MENU
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
-    )
-
     assert result["type"] == FlowResultType.CREATE_ENTRY
     assert entry.data == original_data
     assert entry.options == original_options
@@ -1801,13 +1762,13 @@ async def test_options_flow_recovers_after_deselecting_every_source(
 
     result = await options_flow.async_init(entry.entry_id)
     flow_id = result["flow_id"]
-    await options_flow.async_configure(flow_id, {"next_step_id": "all_devices"})
+    form = await options_flow.async_configure(flow_id)
+    assert form["type"] is FlowResultType.FORM
+    assert form["step_id"] == "device_selection"
+    assert form["last_step"]
     result = await options_flow.async_configure(
         flow_id, {"stations": [], CONF_SELECTED_MEDIAN_ENTITIES: []}
     )
-    assert result["type"] == FlowResultType.MENU
-    result = await options_flow.async_configure(flow_id, {"next_step_id": "finish"})
-
     assert result["type"] == FlowResultType.FORM
     assert result["step_id"] == "device_selection"
     assert result["errors"] == {"base": "mindestens_eine_auswahl"}
@@ -1818,9 +1779,6 @@ async def test_options_flow_recovers_after_deselecting_every_source(
     hass.config_entries.async_reload.assert_not_awaited()
 
     result = await options_flow.async_configure(flow_id, {"stations": ["Naunhof_Nr2"]})
-    assert result["type"] == FlowResultType.MENU
-    result = await options_flow.async_configure(flow_id, {"next_step_id": "finish"})
-
     assert result["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr2"]
@@ -1862,17 +1820,11 @@ async def test_options_flow_snapshot_failure_does_not_update_or_reload(
     entry.add_to_hass(hass)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
-    await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "all_devices"}
-    )
-    await hass.config_entries.options.async_configure(
-        result["flow_id"], {"stations": ["Naunhof_Nr1", "Naunhof_Nr2"]}
-    )
     snapshot_devices = mock_config_service.snapshot_devices
     snapshot_source = snapshot_devices.side_effect
     snapshot_devices.side_effect = DeviceCatalogError("nicht erreichbar")
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
+        result["flow_id"], {"stations": ["Naunhof_Nr1", "Naunhof_Nr2"]}
     )
 
     assert result["type"] == FlowResultType.FORM
@@ -1893,11 +1845,6 @@ async def test_options_flow_snapshot_failure_does_not_update_or_reload(
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], {"stations": selection}
     )
-    assert result["type"] == FlowResultType.MENU
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "finish"}
-    )
-
     assert result["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
     assert entry.options[CONF_SELECTED_DEVICES] == ["Naunhof_Nr1", "Naunhof_Nr2"]

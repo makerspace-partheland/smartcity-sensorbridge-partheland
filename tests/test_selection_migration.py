@@ -137,6 +137,14 @@ async def test_migration_then_reload_preserves_selection_and_registry(
         suggested_object_id="meine_messstelle",
     )
 
+    station_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, station_id)}
+    )
+    old_tracker = entity_registry.async_get_or_create(
+        "device_tracker", DOMAIN, f"{station_id}_location",
+        config_entry=entry, device_id=station_device.id,
+    )
+
     expected_options = {**stored_options, **effective_selection}
     expected_supplemental = (
         {DWD_PRECIPITATION_STATIONS["07362"]["source"], GEOBOX_BRANDIS_SOURCE}
@@ -166,11 +174,15 @@ async def test_migration_then_reload_preserves_selection_and_registry(
         )
         assert sensor_id == old_sensor.entity_id
         assert hass.states.get(sensor_id) is not None
-        tracker_id = entity_registry.async_get_entity_id(
-            "device_tracker", DOMAIN, f"{station_id}_location"
+        assert entity_registry.async_get(old_tracker.entity_id) is None
+        diag_id = entity_registry.async_get_entity_id(
+            "sensor", DOMAIN, f"{station_id}___device_meta"
         )
-        assert tracker_id is not None
-        assert hass.states.get(tracker_id) is not None
+        assert diag_id is not None
+        diag_state = hass.states.get(diag_id)
+        assert diag_state is not None
+        assert diag_state.attributes["latitude"] == 51.27
+        assert diag_state.attributes["longitude"] == 12.59
         median_entity_id = entity_registry.async_get_entity_id(
             "sensor", DOMAIN, f"{median_id}___device_meta"
         )
@@ -180,18 +192,74 @@ async def test_migration_then_reload_preserves_selection_and_registry(
         )
         assert median_device is not None
         assert (DOMAIN, median_id) in median_device.identifiers
-        return tracker_id
+        return diag_id
 
     try:
         assert await hass.config_entries.async_setup(entry_id)
         await hass.async_block_till_done()
-        original_tracker_id = assert_loaded_selection()
+        original_diagnostic_id = assert_loaded_selection()
         original_runtime = entry.runtime_data
 
         assert await hass.config_entries.async_reload(entry_id)
         await hass.async_block_till_done()
         assert entry.runtime_data is not original_runtime
-        assert assert_loaded_selection() == original_tracker_id
+        assert assert_loaded_selection() == original_diagnostic_id
     finally:
         if entry.state is ConfigEntryState.LOADED:
             await hass.config_entries.async_unload(entry_id)
+
+
+async def test_legacy_sensor_is_only_assigned_to_its_matching_station(
+    hass, offline_sources
+):
+    from custom_components.sensorbridge_partheland import (
+        _async_legacy_device_metadata,
+    )
+
+    ids = ["station", "station_nord"]
+    entry = MockConfigEntry(domain=DOMAIN, version=1, data={
+        CONF_DEVICE_METADATA: {key: _cached_station(key) for key in ids}
+    })
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "sensor", DOMAIN, "station_nord_humidity", config_entry=entry
+    )
+    registry.async_get_or_create(
+        "device_tracker", DOMAIN, "station_nord_location", config_entry=entry
+    )
+
+    metadata = await _async_legacy_device_metadata(hass, entry, ids)
+    assert metadata["station"]["sensors"] == ["temperature"]
+    assert metadata["station_nord"]["sensors"] == ["temperature", "humidity"]
+
+
+async def test_deselection_removes_only_the_device_owned_by_this_entry(hass):
+    from custom_components.sensorbridge_partheland import (
+        _async_cleanup_unselected_entities_and_devices,
+    )
+
+    entry = MockConfigEntry(domain=DOMAIN, options={CONF_SELECTED_DEVICES: []})
+    other = MockConfigEntry(domain="other_integration")
+    entry.add_to_hass(hass)
+    other.add_to_hass(hass)
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+    removed = devices.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, "removed")}
+    )
+    foreign = devices.async_get_or_create(
+        config_entry_id=other.entry_id, identifiers={(DOMAIN, "foreign")}
+    )
+    sensor = entities.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        "removed_humidity",
+        config_entry=entry,
+        device_id=removed.id,
+    )
+
+    await _async_cleanup_unselected_entities_and_devices(hass, entry)
+    assert entities.async_get(sensor.entity_id) is None
+    assert devices.async_get(removed.id) is None
+    assert devices.async_get(foreign.id) is not None

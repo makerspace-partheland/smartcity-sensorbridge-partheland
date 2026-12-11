@@ -6,9 +6,8 @@ import logging
 from typing import Any
 from uuid import uuid4
 
-import voluptuous as vol
+import probatio
 from homeassistant import config_entries
-from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.selector import (
     BooleanSelector,
     SelectOptionDict,
@@ -51,6 +50,7 @@ _CONF_WATER_LEVEL = "water_level"
 _CONF_TEMPERATURE_MOISTURE = "temperature_moisture"
 _CONF_OTHER = "other"
 
+
 _DEVICE_FIELDS = {
     _CONF_STATIONS: {"senseBox"},
     _CONF_WATER_LEVEL: {"WaterLevel"},
@@ -62,11 +62,12 @@ async def _async_ignore_probe_message(_topic: str, _payload: Any) -> None:
     """Die Verbindungsprüfung benötigt keine Messwerte."""
 
 
-class _AccumulatingSelectionFlow:
+class _AccumulatingSelectionFlow(config_entries.ConfigEntryBaseFlow):
     """Gemeinsamer, kumulierender Auswahlablauf."""
 
     config_service: ConfigService | None
-    _start_step_id: str
+    _is_options_flow = False
+
 
     def _init_selection_state(
         self,
@@ -142,7 +143,7 @@ class _AccumulatingSelectionFlow:
 
     async def async_step_search(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if user_input is None:
             return self._show_search_form()
 
@@ -167,7 +168,7 @@ class _AccumulatingSelectionFlow:
 
     async def async_step_all_devices(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         return self._show_device_selection_form(
             set(self.devices),
             set(self.median_entities),
@@ -175,13 +176,17 @@ class _AccumulatingSelectionFlow:
 
     async def async_step_device_selection(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if user_input is None:
             return self._show_device_selection_form(
                 self.visible_devices,
                 self.visible_medians,
             )
 
+        self._apply_selection(user_input)
+        return self._show_selection_menu()
+
+    def _apply_selection(self, user_input: dict[str, Any]) -> None:
         for field, device_types in _DEVICE_FIELDS.items():
             visible = {
                 device_id
@@ -211,16 +216,30 @@ class _AccumulatingSelectionFlow:
         )
         self.selected_medians.difference_update(self.visible_medians)
         self.selected_medians.update(selected_medians)
-        return self._show_selection_menu()
+        if self._is_options_flow:
+            self.include_dwd_pollen = bool(
+                user_input.get(CONF_INCLUDE_DWD_POLLEN, False)
+            )
+            self.include_dwd_precipitation_brandis = bool(
+                user_input.get(CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False)
+            )
+            self.include_dwd_precipitation_belgershain = bool(
+                user_input.get(
+                    CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False
+                )
+            )
+            self.include_geobox_brandis = bool(
+                user_input.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)
+            )
 
     async def async_step_selection_menu(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         return self._show_selection_menu()
 
     async def async_step_extras(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if user_input is not None:
             self.include_dwd_pollen = bool(
                 user_input.get(CONF_INCLUDE_DWD_POLLEN, False)
@@ -238,21 +257,21 @@ class _AccumulatingSelectionFlow:
 
         return self.async_show_form(
             step_id="extras",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_DWD_POLLEN,
                         default=self.include_dwd_pollen,
                     ): BooleanSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS,
                         default=self.include_dwd_precipitation_brandis,
                     ): BooleanSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN,
                         default=self.include_dwd_precipitation_belgershain,
                     ): BooleanSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_GEOBOX_BRANDIS,
                         default=self.include_geobox_brandis,
                     ): BooleanSelector(),
@@ -260,16 +279,13 @@ class _AccumulatingSelectionFlow:
             ),
         )
 
-    def _show_start_menu(self) -> FlowResult:
-        menu_options = ["search", "all_devices"]
-        if self._start_step_id == "init":
-            menu_options.append("extras")
+    def _show_start_menu(self) -> config_entries.ConfigFlowResult:
         return self.async_show_menu(
-            step_id=self._start_step_id,
-            menu_options=menu_options,
+            step_id="user",
+            menu_options=["search", "all_devices"],
         )
 
-    def _show_selection_menu(self) -> FlowResult:
+    def _show_selection_menu(self) -> config_entries.ConfigFlowResult:
         return self.async_show_menu(
             step_id="selection_menu",
             menu_options=["search", "all_devices", "extras", "finish"],
@@ -289,10 +305,14 @@ class _AccumulatingSelectionFlow:
             },
         )
 
-    def _show_search_form(self, errors: dict[str, str] | None = None) -> FlowResult:
+    def _show_search_form(
+        self, errors: dict[str, str] | None = None
+    ) -> config_entries.ConfigFlowResult:
         return self.async_show_form(
             step_id="search",
-            data_schema=vol.Schema({vol.Required(CONF_SEARCH_TERM): TextSelector()}),
+            data_schema=probatio.Schema(
+                {probatio.Required(CONF_SEARCH_TERM): TextSelector()}
+            ),
             errors=errors,
             description_placeholders={
                 "selected_count": str(
@@ -306,10 +326,10 @@ class _AccumulatingSelectionFlow:
         visible_devices: set[str],
         visible_medians: set[str],
         errors: dict[str, str] | None = None,
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         self.visible_devices = set(visible_devices)
         self.visible_medians = set(visible_medians)
-        fields: dict[Any, SelectSelector] = {}
+        fields: dict[Any, Any] = {}
 
         for field, device_types in _DEVICE_FIELDS.items():
             options = {
@@ -319,7 +339,7 @@ class _AccumulatingSelectionFlow:
             }
             if options:
                 fields[
-                    vol.Optional(
+                    probatio.Optional(
                         field,
                         default=sorted(self.selected_devices & set(options)),
                     )
@@ -339,7 +359,7 @@ class _AccumulatingSelectionFlow:
         }
         if other_options:
             fields[
-                vol.Optional(
+                probatio.Optional(
                     _CONF_OTHER,
                     default=sorted(self.selected_devices & set(other_options)),
                 )
@@ -355,7 +375,7 @@ class _AccumulatingSelectionFlow:
                 for entity_id in self.visible_medians
             }
             fields[
-                vol.Optional(
+                probatio.Optional(
                     CONF_SELECTED_MEDIAN_ENTITIES,
                     default=sorted(self.selected_medians & self.visible_medians),
                 )
@@ -365,16 +385,36 @@ class _AccumulatingSelectionFlow:
                 self.sensor_plural_text,
             )
 
+        if self._is_options_flow:
+            fields.update(
+                {
+                    probatio.Required(
+                        CONF_INCLUDE_DWD_POLLEN,
+                        default=self.include_dwd_pollen,
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS,
+                        default=self.include_dwd_precipitation_brandis,
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN,
+                        default=self.include_dwd_precipitation_belgershain,
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        CONF_INCLUDE_GEOBOX_BRANDIS,
+                        default=self.include_geobox_brandis,
+                    ): BooleanSelector(),
+                }
+            )
+
         return self.async_show_form(
             step_id="device_selection",
-            data_schema=vol.Schema(fields),
+            data_schema=probatio.Schema(fields),
             errors=errors,
+            last_step=self._is_options_flow,
             description_placeholders={
                 "result_count": str(
                     len(self.visible_devices) + len(self.visible_medians)
-                ),
-                "selected_count": str(
-                    len(self.selected_devices) + len(self.selected_medians)
                 ),
             },
         )
@@ -403,7 +443,6 @@ class ConfigFlow(
     """Konfiguriert SensorBridge Partheland."""
 
     VERSION = CONFIG_ENTRY_VERSION
-    _start_step_id = "user"
 
     def __init__(self) -> None:
         self.config_service: ConfigService | None = None
@@ -411,7 +450,7 @@ class ConfigFlow(
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if self._async_current_entries():
             return self.async_abort(reason=ABORT_ALREADY_CONFIGURED)
 
@@ -423,10 +462,12 @@ class ConfigFlow(
 
     async def async_step_retry_catalog(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         return await self._async_open_catalog(retry=True)
 
-    async def _async_open_catalog(self, *, retry: bool) -> FlowResult:
+    async def _async_open_catalog(
+        self, *, retry: bool
+    ) -> config_entries.ConfigFlowResult:
         assert self.config_service is not None
         try:
             if retry:
@@ -440,7 +481,7 @@ class ConfigFlow(
 
     async def async_step_catalog_unavailable(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         choices = ["retry_catalog"]
         if self.median_entities:
             choices.append("all_devices")
@@ -448,7 +489,7 @@ class ConfigFlow(
 
     async def async_step_finish(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if not self.selected_devices and not self.selected_medians:
             return self._show_device_selection_form(
                 set(self.devices),
@@ -523,15 +564,26 @@ class OptionsFlowHandler(
 ):
     """Ändert die Geräteauswahl ohne bestehende Einträge zu verlieren."""
 
-    _start_step_id = "init"
+    _is_options_flow = True
 
     def __init__(self) -> None:
         self.config_service: ConfigService | None = None
         self._init_selection_state()
 
+    async def async_step_device_selection(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Speichere die gewählte Auswahl über die native Formularaktion."""
+        if user_input is None:
+            return self._show_device_selection_form(
+                self.visible_devices, self.visible_medians
+            )
+        self._apply_selection(user_input)
+        return await self.async_step_finish()
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         settings = entry_settings(self.config_entry)
         current_devices = list(settings.get(CONF_SELECTED_DEVICES, []))
         current_medians = list(settings.get(CONF_SELECTED_MEDIAN_ENTITIES, []))
@@ -557,11 +609,13 @@ class OptionsFlowHandler(
                 errors={"base": ERROR_CANNOT_CONNECT},
             )
 
-        return self._show_start_menu()
+        return self._show_device_selection_form(
+            set(self.devices), set(self.median_entities)
+        )
 
     async def async_step_finish(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if not self.selected_devices and not self.selected_medians:
             return self._show_device_selection_form(
                 set(self.devices),
@@ -635,7 +689,7 @@ def _multi_select(
                 )
             ],
             multiple=True,
-            mode=SelectSelectorMode.LIST,
+            mode=SelectSelectorMode.DROPDOWN,
             custom_value=False,
         )
     )
@@ -646,28 +700,9 @@ def _option_label(
     sensor_singular_text: str,
     sensor_plural_text: str,
 ) -> str:
-    item_id = str(item.get("id", ""))
-    name = str(item.get("name") or item_id)
-    display_id = _wrap_identifier(item_id)
-    identity = display_id if name == item_id else f"{name} · {display_id}"
+    name = item.get("name") or item.get("id", "")
     sensor_count = len(item.get("sensors", []))
     sensor_text = (
         sensor_singular_text if sensor_count == 1 else sensor_plural_text
     )
-    return f"{identity} ({sensor_count} {sensor_text})"
-
-
-def _wrap_identifier(identifier: str) -> str:
-    wrapped: list[str] = []
-    uninterrupted = 0
-    for index, character in enumerate(identifier):
-        wrapped.append(character)
-        if character in "-_":
-            wrapped.append("\u200b")
-            uninterrupted = 0
-        else:
-            uninterrupted += 1
-            if uninterrupted == 12 and index < len(identifier) - 1:
-                wrapped.append("\u200b")
-                uninterrupted = 0
-    return "".join(wrapped)
+    return f"{name} ({sensor_count} {sensor_text})"

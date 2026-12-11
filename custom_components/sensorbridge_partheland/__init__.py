@@ -8,18 +8,22 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
-from homeassistant.config_entries import (
-    ConfigEntry,
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import (
     ConfigEntryError,
     ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
 )
-from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -47,6 +51,8 @@ from .mqtt_service import MQTTService
 from .parser_service import ParserService
 from .runtime import SensorBridgeConfigEntry, SensorBridgeRuntimeData, entry_settings
 from .translation_helper import sensor_names_from_translations
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LOGGER = logging.getLogger(__name__)
 _SHUTDOWN_ATTEMPTS = 3
@@ -104,20 +110,26 @@ async def _async_legacy_device_metadata(
 
     aliases = await service.get_field_aliases()
     registry = er.async_get(hass)
+    device_ids = sorted(selected_ids, key=len, reverse=True)
     for registry_entry in registry.entities.values():
-        if registry_entry.config_entry_id != config_entry.entry_id:
+        if (
+            registry_entry.config_entry_id != config_entry.entry_id
+            or registry_entry.domain != "sensor"
+            or registry_entry.platform != DOMAIN
+        ):
             continue
-        for device_id in selected_ids:
+        for device_id in device_ids:
             prefix = f"{device_id}_"
             if not registry_entry.unique_id.startswith(prefix):
                 continue
             raw_name = registry_entry.unique_id[len(prefix) :]
             if raw_name == "__device_meta":
-                continue
+                break
             sensor_name = aliases.get(raw_name, raw_name)
             sensors = metadata[device_id].setdefault("sensors", [])
             if sensor_name not in sensors:
                 sensors.append(sensor_name)
+            break
 
     return metadata
 
@@ -538,7 +550,7 @@ async def async_setup_entry(
             selected_median_entities,
         )
 
-        supplemental_tasks: list[asyncio.Task] = []
+        supplemental_tasks: list[asyncio.Task[None]] = []
         if settings.get(CONF_INCLUDE_DWD_POLLEN, False):
             from .coordinator import DwdPollenCoordinator
 
@@ -563,8 +575,11 @@ async def async_setup_entry(
                         hass,
                         runtime,
                         station["source"],
-                        lambda station_id=station_id: DwdPrecipitationCoordinator(
-                            hass, entry, station_id
+                        partial(
+                            DwdPrecipitationCoordinator,
+                            hass,
+                            entry,
+                            station_id,
                         ),
                     )
                 )
@@ -661,6 +676,8 @@ async def async_unload_entry(
     _LOGGER.info("Unloading SensorBridge integration")
 
     runtime = entry.runtime_data
+    if runtime is None:
+        return True
     if not await _async_unload_runtime(
         hass,
         entry,
@@ -673,8 +690,20 @@ async def async_unload_entry(
     return True
 
 
+async def async_remove_entry(
+    hass: HomeAssistant, entry: SensorBridgeConfigEntry
+) -> None:
+    """Entfernt den letzten MQTT-Stand eines gelöschten Config Entry."""
+    store = Store[dict[str, Any]](
+        hass,
+        1,
+        f"{DOMAIN}.{entry.entry_id}.mqtt_state",
+    )
+    await store.async_remove()
+
+
 async def async_remove_config_entry_device(
-    hass: HomeAssistant, entry: ConfigEntry, device_entry
+    hass: HomeAssistant, entry: ConfigEntry, device_entry: dr.DeviceEntry
 ) -> bool:
     """Ermöglicht das direkte Löschen eines Geräts in der Geräte-Ansicht.
 
@@ -694,12 +723,14 @@ async def async_remove_config_entry_device(
         settings = entry_settings(entry)
         options = dict(entry.options)
         changed = False
+        removed_mqtt_source = False
         removed_source: str | None = None
 
         # Aus ausgewählten Geräten entfernen
         if external_id in settings.get(CONF_SELECTED_DEVICES, []):
             options[CONF_SELECTED_DEVICES] = [d for d in settings.get(CONF_SELECTED_DEVICES, []) if d != external_id]
             changed = True
+            removed_mqtt_source = True
 
         # Aus ausgewählten Median-Entities entfernen
         if external_id in settings.get(CONF_SELECTED_MEDIAN_ENTITIES, []):
@@ -707,6 +738,7 @@ async def async_remove_config_entry_device(
                 m for m in settings.get(CONF_SELECTED_MEDIAN_ENTITIES, []) if m != external_id
             ]
             changed = True
+            removed_mqtt_source = True
 
         if external_id == DWD_POLLEN_DEVICE_ID:
             removed_source = DWD_POLLEN_SOURCE
@@ -730,6 +762,9 @@ async def async_remove_config_entry_device(
         if changed:
             # 1) Config-Entry aktualisieren (damit Auswahl konsistent ist)
             hass.config_entries.async_update_entry(entry, options=options)
+            runtime = getattr(entry, "runtime_data", None)
+            if removed_mqtt_source and runtime is not None:
+                await runtime.coordinator.async_forget_mqtt_state(external_id)
 
         if removed_source is not None:
             runtime = getattr(entry, "runtime_data", None)
@@ -805,43 +840,34 @@ async def _async_cleanup_unselected_entities_and_devices(
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
 
-    # 1) Nicht mehr ausgewählte Entitäten entfernen (nur solche unseres Config-Entries)
-    for entity_id, reg_entry in list(entity_registry.entities.items()):
-        if reg_entry.config_entry_id != entry.entry_id:
-            continue
-
-        device_entry = device_registry.async_get(reg_entry.device_id)
-        if not device_entry:
-            continue
-
-        external_ids = [did for (dom, did) in device_entry.identifiers if dom == DOMAIN]
+    selected = selected_devices | selected_median | selected_supplemental
+    for device in dr.async_entries_for_config_entry(
+        device_registry, entry.entry_id
+    ):
+        external_ids = {
+            did for dom, did in device.identifiers if dom == DOMAIN
+        }
         if not external_ids:
             continue
-
-        external_id = external_ids[0]
-        is_selected = (
-            (external_id in selected_devices)
-            or (external_id in selected_median)
-            or (external_id in selected_supplemental)
-        )
-        if not is_selected:
-            entity_registry.async_remove(entity_id)
-
-    # 2) Geräte ohne Entitäten entfernen
-    for device_id, device_entry in list(device_registry.devices.items()):
-        if not any(dom == DOMAIN for dom, _ in device_entry.identifiers):
-            continue
-
-        has_entities = any(
-            (reg_entry.device_id == device_id) and (reg_entry.platform == DOMAIN)
-            for reg_entry in entity_registry.entities.values()
-        )
-
-        if not has_entities:
-            try:
-                device_registry.async_remove_device(device_id)
-            except Exception as e:
-                _LOGGER.debug("Konnte Gerät %s nicht entfernen: %s", device_id, e)
+        selected_device = bool(external_ids & selected)
+        for reg_entry in er.async_entries_for_device(
+            entity_registry, device.id, include_disabled_entities=True
+        ):
+            if (
+                reg_entry.config_entry_id != entry.entry_id
+                or reg_entry.platform != DOMAIN
+            ):
+                continue
+            legacy_tracker = reg_entry.domain == "device_tracker" and any(
+                reg_entry.unique_id == f"{did}_location"
+                for did in external_ids
+            )
+            if legacy_tracker or not selected_device:
+                entity_registry.async_remove(reg_entry.entity_id)
+        if not selected_device and not er.async_entries_for_device(
+            entity_registry, device.id, include_disabled_entities=True
+        ):
+            device_registry.async_remove_device(device.id)
 
 
 def _registered_sensors(hass: HomeAssistant) -> list[er.RegistryEntry]:

@@ -125,7 +125,9 @@ def test_update_uses_the_paho_pin_shared_by_supported_ha_releases(
 
     manifest = tmp_path / UPDATE_REQUIREMENTS.MANIFEST_PATH
     manifest.parent.mkdir(parents=True)
-    original_manifest = '{"requirements": ["paho-mqtt==2.1.0"], "version": "1.6.2"}\n'
+    original_manifest = (
+        '{"requirements": ["paho-mqtt>=2.1.0"], "version": "1.6.2"}\n'
+    )
     manifest.write_text(original_manifest, encoding="utf-8")
 
     marketplace = tmp_path / "hacs.json"

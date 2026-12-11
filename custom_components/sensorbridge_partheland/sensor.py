@@ -17,11 +17,10 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import StateType
@@ -55,10 +54,12 @@ async def async_setup_entry(
     _LOGGER.debug("Setting up SensorBridge sensors")
 
     runtime = entry.runtime_data
+    if runtime is None:
+        raise RuntimeError("SensorBridge-Laufzeitdaten fehlen")
     coordinator = runtime.coordinator
     config_service = runtime.config_service
 
-    entities = []
+    entities: list[SensorEntity] = []
 
     settings = entry_settings(entry)
     selected_devices = tuple(settings.get(CONF_SELECTED_DEVICES, []))
@@ -91,7 +92,7 @@ async def async_setup_entry(
                 err,
             )
 
-    supplemental_coordinators = entry.runtime_data.supplemental_coordinators
+    supplemental_coordinators = runtime.supplemental_coordinators
     pollen_coordinator = supplemental_coordinators.get(DWD_POLLEN_SOURCE)
     if pollen_coordinator is not None:
         try:
@@ -130,13 +131,19 @@ async def async_setup_entry(
             _LOGGER.error("Error setting up GeoBox entities: %s", err)
 
     _LOGGER.info("Created %d sensor entities", len(entities))
+    await _async_remove_excluded_sensor_entities(
+        hass, entry, selected_devices, config_service
+    )
     async_add_entities(entities)
 
     if not selected_devices:
         return
 
     added_ids = {
-        entity.unique_id for entity in entities if isinstance(entity, SensorEntity)
+        unique_id
+        for entity in entities
+        if isinstance(entity, SensorEntity)
+        and (unique_id := entity.unique_id) is not None
     }
     catalog_task: asyncio.Task[None] | None = None
 
@@ -236,7 +243,7 @@ async def create_device_entities(
     config_service: ConfigServiceProtocol,
 ) -> list[SensorBridgeSensor]:
     """Erstellt Entities für ein einzelnes Gerät."""
-    entities = []
+    entities: list[SensorBridgeSensor] = []
 
     try:
         # Device-Info laden
@@ -246,77 +253,70 @@ async def create_device_entities(
             return entities
 
         # Sensoren des Geräts
-        sensors = device_info.get("sensors", [])
+        raw_sensors = device_info.get("sensors", [])
+        sensors = [sensor for sensor in raw_sensors if isinstance(sensor, str)]
 
-        # 1) Gerätespezifische primäre Darstellung sicherstellen
-        device_type = device_info.get("type", "").lower()
-
-        # Für senseBox: dedizierte Meta-Entity zuerst (Icon: mdi:memory)
-        if device_type == "sensebox":
-            meta_entity_data = {
-                "device_id": device_id,
-                "sensor_type": "__device_meta",
-                "device_name": device_info.get("name", device_id),
-                "attributes": {
-                    "device_id": device_id,
-                    "device_name": device_info.get("name", device_id),
-                    "device_type": device_info.get("type", "senseBox"),
-                    "topic_pattern": device_info.get("topic_pattern"),
-                    "sensors": sensors,
-                    "sensors_count": len(sensors),
-                },
-            }
-            meta_entity = SensorBridgeSensor(coordinator, meta_entity_data, config_service)
-            # Icon-Override und Kategorie für Meta-Entity setzen
-            meta_entity._attr_icon = "mdi:memory"
-            meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
-            entities.append(meta_entity)
-
-        # Für median: dedizierte Meta-Entity zuerst (Icon: mdi:chart-box-outline)
-        if device_type == "median":
-            meta_entity_data = {
-                "device_id": device_id,
-                "sensor_type": "__device_meta",
-                "device_name": device_info.get("name", device_id),
-                "attributes": {
-                    "device_id": device_id,
-                    "device_name": device_info.get("name", device_id),
-                    "device_type": device_info.get("type", "median"),
-                    "topic_pattern": device_info.get("topic_pattern"),
-                    "sensors": sensors,
-                    "sensors_count": len(sensors),
-                },
-            }
-            meta_entity = SensorBridgeSensor(coordinator, meta_entity_data, config_service)
-            meta_entity._attr_icon = "mdi:chart-box-outline"
-            meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
-            entities.append(meta_entity)
-
-        # Für alle anderen Gerätetypen ebenfalls eine Meta-Entity (Icon je Typ)
-        if device_type not in ("sensebox", "median"):
-            meta_entity_data = {
-                "device_id": device_id,
-                "sensor_type": "__device_meta",
-                "device_name": device_info.get("name", device_id),
-                "attributes": {
-                    "device_id": device_id,
-                    "device_name": device_info.get("name", device_id),
-                    "device_type": device_info.get("type", device_type),
-                    "topic_pattern": device_info.get("topic_pattern"),
-                    "sensors": sensors,
-                    "sensors_count": len(sensors),
-                },
-            }
-            meta_entity = SensorBridgeSensor(coordinator, meta_entity_data, config_service)
-            # Icon abhängig vom Gerätetyp bestimmen
-            if device_type == "waterlevel":
-                meta_entity._attr_icon = "mdi:waves"
-            elif device_type == "temperature":
-                meta_entity._attr_icon = "mdi:thermometer"
-            else:
-                meta_entity._attr_icon = "mdi:sensor"
-            meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
-            entities.append(meta_entity)
+        raw_device_type = device_info.get("type", "")
+        device_type = (
+            raw_device_type.lower() if isinstance(raw_device_type, str) else ""
+        )
+        raw_device_name = device_info.get("name")
+        device_name = (
+            raw_device_name if isinstance(raw_device_name, str) else device_id
+        )
+        attrs: dict[str, Any] = {
+            "device_id": device_id,
+            "device_name": device_name,
+            "device_type": device_info.get("type", ""),
+            "topic_pattern": device_info.get("topic_pattern"),
+            "sensors": sensors,
+            "sensors_count": len(sensors),
+        }
+        latitude = device_info.get("latitude")
+        longitude = device_info.get("longitude")
+        if (
+            isinstance(latitude, (int, float))
+            and not isinstance(latitude, bool)
+            and isinstance(longitude, (int, float))
+            and not isinstance(longitude, bool)
+            and -90 <= latitude <= 90
+            and -180 <= longitude <= 180
+        ):
+            attrs.update(latitude=latitude, longitude=longitude)
+        for attribute, source_key in (
+            ("api_id", "api_id"),
+            ("api_type", "api_type"),
+            ("status", "status"),
+            ("catalog_last_seen", "last_seen"),
+            ("operational_status", "operationalstatus"),
+            ("active", "active"),
+            ("location_type", "location_type"),
+        ):
+            value = device_info.get(source_key)
+            if value is not None and value != "":
+                attrs[attribute] = value
+        urls = device_info.get("external_urls")
+        if not isinstance(urls, dict):
+            urls = {}
+        for attribute, key in (
+            ("makerspace_url", "makerspace"),
+            ("open_sense_map_url", "openSenseMap"),
+        ):
+            if urls.get(key):
+                attrs[attribute] = urls[key]
+        meta_entity = SensorBridgeSensor(coordinator, {
+            "device_id": device_id,
+            "device_name": device_name,
+            "sensor_type": "__device_meta",
+            "attributes": attrs,
+            "external_urls": urls,
+        }, config_service)
+        meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
+        meta_entity._attr_icon = {
+            "sensebox": "mdi:memory", "median": "mdi:chart-box-outline",
+            "waterlevel": "mdi:waves", "temperature": "mdi:thermometer",
+        }.get(device_type, "mdi:sensor")
+        entities.append(meta_entity)
 
         # 2) Sensor-Reihenfolge pro Typ: wichtigstes zuerst
         if device_type == "waterlevel":
@@ -358,13 +358,53 @@ async def create_device_entities(
         return entities
 
 
+async def _async_remove_excluded_sensor_entities(
+    hass: HomeAssistant,
+    entry: SensorBridgeConfigEntry,
+    selected_devices: tuple[str, ...],
+    config_service: ConfigServiceProtocol,
+) -> None:
+    """Entfernt früher angelegte technische Katalogfelder aus der Registry."""
+    registry = er.async_get(hass)
+    try:
+        devices = {
+            device_id: await config_service.get_device_by_id(device_id)
+            for device_id in selected_devices
+        }
+    except Exception as err:
+        _LOGGER.debug("Katalogfelder konnten nicht aufgeräumt werden: %s", err)
+        return
+
+    for registry_entry in er.async_entries_for_config_entry(
+        registry, entry.entry_id
+    ):
+        if (
+            registry_entry.domain != "sensor"
+            or registry_entry.platform != DOMAIN
+        ):
+            continue
+        for device_id in sorted(devices, key=len, reverse=True):
+            device = devices[device_id]
+            if not device:
+                continue
+            prefix = f"{device_id}_"
+            if not registry_entry.unique_id.startswith(prefix):
+                continue
+            sensor_name = registry_entry.unique_id.removeprefix(prefix)
+            if await config_service.is_catalog_sensor_excluded(
+                device, sensor_name
+            ):
+                registry.async_remove(registry_entry.entity_id)
+            break
+
+
 async def create_median_entities(
     coordinator: SensorBridgeCoordinator,
     median_id: str,
     config_service: ConfigServiceProtocol,
 ) -> list[SensorBridgeSensor]:
     """Erstellt Entities für Median-Daten."""
-    entities = []
+    entities: list[SensorBridgeSensor] = []
 
     try:
         # Median-Info laden
@@ -374,14 +414,10 @@ async def create_median_entities(
             return entities
 
         # Sensoren des Medians
-        sensors = median_info.get("sensors", [])
+        raw_sensors = median_info.get("sensors", [])
+        sensors = [sensor for sensor in raw_sensors if isinstance(sensor, str)]
 
         # Meta-Entity (Diagnose) anlegen, damit Geräte-Icon/Status klar ist
-        try:
-            from homeassistant.helpers.entity import EntityCategory
-        except Exception:
-            EntityCategory = None  # type: ignore
-
         meta_entity_data = {
             "device_id": median_id,
             "sensor_type": "__device_meta",
@@ -397,8 +433,7 @@ async def create_median_entities(
         }
         meta_entity = SensorBridgeSensor(coordinator, meta_entity_data, config_service)
         meta_entity._attr_icon = "mdi:chart-box-outline"
-        if EntityCategory is not None:
-            meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
+        meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
         entities.append(meta_entity)
 
         for sensor_name in sensors:
@@ -525,7 +560,6 @@ class SensorBridgeSensor(SensorEntity):
         _LOGGER.info("sensor_name: %s", sensor_name)
 
         # Debug-Translation-Test nicht automatisch ausführen
-        self.hass = None  # Wird in async_added_to_hass gesetzt
 
     @property
     @override
@@ -552,19 +586,6 @@ class SensorBridgeSensor(SensorEntity):
         except Exception:
             pass
 
-        # Geräte-Icon anhand der Diagnose-Entität auf das Gerät anwenden
-        try:
-            if self.entity_data.get("sensor_type") == "__device_meta":
-                device_id = self.entity_data.get("device_id")
-                if device_id:
-                    device_registry = dr.async_get(self.coordinator.hass)
-                    dev = device_registry.async_get_device(identifiers={(DOMAIN, device_id)})
-                    if dev is not None:
-                        # Verwende das bereits gesetzte Icon dieser Meta-Entity
-                        device_registry.async_update_device(dev.id, icon=self._attr_icon)
-        except Exception as e:
-            _LOGGER.debug("Konnte Geräte-Icon nicht setzen: %s", e)
-
         # Coordinator-Update-Callback registrieren
         self.async_on_remove(
             self.coordinator.async_add_listener(self.async_write_ha_state)
@@ -583,21 +604,28 @@ class SensorBridgeSensor(SensorEntity):
     async def _load_sensor_attributes(self) -> None:
         """Lädt die Sensor-Attribute aus der Konfiguration."""
         try:
-            sensor_name = self.entity_data.get("sensor_type", "")
+            raw_sensor_name = self.entity_data.get("sensor_type", "")
+            sensor_name = (
+                raw_sensor_name if isinstance(raw_sensor_name, str) else ""
+            )
 
             # Field-Mapping laden
             field_mapping = await self.config_service.get_field_mapping()
-            units = field_mapping.get("units", {})
-            device_classes = field_mapping.get("device_classes", {})
+            units = field_mapping.get("units")
+            device_classes = field_mapping.get("device_classes")
+            if not isinstance(units, dict):
+                units = {}
+            if not isinstance(device_classes, dict):
+                device_classes = {}
 
             # Unit setzen
             unit = units.get(sensor_name)
-            if unit:
+            if isinstance(unit, str) and unit:
                 self._attr_native_unit_of_measurement = unit
 
             # Device-Class setzen
             device_class_str = device_classes.get(sensor_name)
-            if device_class_str:
+            if isinstance(device_class_str, str) and device_class_str:
                 self._attr_device_class = await self._get_device_class(
                     device_class_str
                 )
@@ -608,10 +636,17 @@ class SensorBridgeSensor(SensorEntity):
                     sensor_name, device_class_str
                 )
 
-            # Anzeigename aus Übersetzung auffüllen, damit die UI-Felder nicht leer sind
+            # Home Assistant speichert den übersetzten Originalnamen in der
+            # Entity-Registry. Daher richtet sich die Benennung nach der
+            # Systemsprache der Instanz.
             try:
                 sensor_names = await self.config_service.get_sensor_names()
-                translated = sensor_names.get(self._attr_translation_key)
+                translation_key = self._attr_translation_key
+                translated = (
+                    sensor_names.get(translation_key)
+                    if isinstance(translation_key, str)
+                    else None
+                )
                 self._attr_name = translated or sensor_name
             except Exception as name_err:
                 _LOGGER.debug("Konnte übersetzten Namen nicht laden: %s", name_err)
@@ -667,10 +702,8 @@ class SensorBridgeSensor(SensorEntity):
             )
 
             # Device Class Enum aus der Konfiguration holen
-            device_class_enum = device_class_mapping.get(device_class_str)
-
-            if device_class_enum:
-                return device_class_enum
+            if device_class_str in device_class_mapping:
+                return device_class_mapping[device_class_str]
 
             _LOGGER.warning("Unknown device class: %s", device_class_str)
             return None
@@ -745,8 +778,12 @@ class SensorBridgeSensor(SensorEntity):
     @property
     def native_value(self) -> StateType:
         """Gibt den aktuellen Sensor-Wert zurück."""
-        device_id = self.entity_data.get("device_id")
-        sensor_name = self.entity_data.get("sensor_type")
+        raw_device_id = self.entity_data.get("device_id")
+        raw_sensor_name = self.entity_data.get("sensor_type")
+        device_id = raw_device_id if isinstance(raw_device_id, str) else None
+        sensor_name = (
+            raw_sensor_name if isinstance(raw_sensor_name, str) else None
+        )
 
         # Meta-Entity: Online/Stale/Offline Status
         if sensor_name == "__device_meta":
@@ -763,7 +800,9 @@ class SensorBridgeSensor(SensorEntity):
             # Last Seen und Threshold
             last_seen = None
             try:
-                if hasattr(self.coordinator, "get_device_last_seen"):
+                if device_id and hasattr(
+                    self.coordinator, "get_device_last_seen"
+                ):
                     last_seen = self.coordinator.get_device_last_seen(device_id)
             except Exception:
                 last_seen = None
@@ -771,9 +810,20 @@ class SensorBridgeSensor(SensorEntity):
             # Threshold bestimmen
             stale_after = 300
             try:
-                device_type = self.entity_data.get("attributes", {}).get("device_type")
-                if hasattr(self.coordinator, "get_effective_stale_seconds"):
-                    stale_after = int(self.coordinator.get_effective_stale_seconds(device_id, device_type))
+                raw_device_type = self.entity_data.get("attributes", {}).get(
+                    "device_type"
+                )
+                device_type = (
+                    raw_device_type if isinstance(raw_device_type, str) else ""
+                )
+                if device_id and hasattr(
+                    self.coordinator, "get_effective_stale_seconds"
+                ):
+                    stale_after = int(
+                        self.coordinator.get_effective_stale_seconds(
+                            device_id, device_type
+                        )
+                    )
             except Exception:
                 pass
 
@@ -781,9 +831,13 @@ class SensorBridgeSensor(SensorEntity):
             if not mqtt_connected:
                 return "Offline"
             if last_seen is None:
-                return "Veraltet"
+                return None
             import time as _t
-            return "Online" if (_t.monotonic() - last_seen) <= stale_after else "Veraltet"
+            return (
+                "Online"
+                if (_t.monotonic() - last_seen) <= stale_after
+                else "Veraltet"
+            )
 
         if not device_id or not sensor_name:
             return None
@@ -791,8 +845,10 @@ class SensorBridgeSensor(SensorEntity):
         # Daten vom Coordinator holen
         coordinator_data = self.coordinator.data
         device_data = coordinator_data.get(device_id, {})
-
-        return device_data.get(sensor_name)
+        if not isinstance(device_data, dict):
+            return None
+        value = device_data.get(sensor_name)
+        return value if isinstance(value, (str, int, float)) else None
 
     @property
     def extra_state_attributes(self) -> Dict[str, Any]:
@@ -802,9 +858,12 @@ class SensorBridgeSensor(SensorEntity):
         try:
             mqtt_connected = getattr(self.coordinator.mqtt_service, "is_connected", False)
             attrs["mqtt_connected"] = "Ja" if bool(mqtt_connected) else "Nein"
-            device_id = self.entity_data.get("device_id")
+            raw_device_id = self.entity_data.get("device_id")
+            device_id = (
+                raw_device_id if isinstance(raw_device_id, str) else None
+            )
             last_seen = None
-            if hasattr(self.coordinator, "get_device_last_seen"):
+            if device_id and hasattr(self.coordinator, "get_device_last_seen"):
                 last_seen = self.coordinator.get_device_last_seen(device_id)
             if last_seen is not None:
                 delta_seconds = max(0.0, time.monotonic() - last_seen)
@@ -813,8 +872,15 @@ class SensorBridgeSensor(SensorEntity):
             if self.entity_data.get("sensor_type") == "__device_meta":
                 # Threshold
                 try:
-                    device_type = attrs.get("device_type")
-                    if hasattr(self.coordinator, "get_effective_stale_seconds"):
+                    raw_device_type = attrs.get("device_type")
+                    device_type = (
+                        raw_device_type
+                        if isinstance(raw_device_type, str)
+                        else ""
+                    )
+                    if device_id and hasattr(
+                        self.coordinator, "get_effective_stale_seconds"
+                    ):
                         threshold_seconds = int(
                             self.coordinator.get_effective_stale_seconds(device_id, device_type)
                         )
@@ -845,20 +911,31 @@ class SensorBridgeSensor(SensorEntity):
             return False
 
         # Stale-Detection pro Gerät
-        device_id = self.entity_data.get("device_id")
+        raw_device_id = self.entity_data.get("device_id")
+        device_id = raw_device_id if isinstance(raw_device_id, str) else None
         last_seen = None
-        if hasattr(self.coordinator, "get_device_last_seen"):
+        if device_id and hasattr(self.coordinator, "get_device_last_seen"):
             last_seen = self.coordinator.get_device_last_seen(device_id)
         if last_seen is None:
             # Noch keine Daten empfangen → nicht als unavailable markieren
             return True
         stale_after = 300
         # Gerätetyp bestimmen (für per-type Stale)
-        device_type = self.entity_data.get("attributes", {}).get("device_type")
+        raw_device_type = self.entity_data.get("attributes", {}).get(
+            "device_type"
+        )
+        device_type = (
+            raw_device_type if isinstance(raw_device_type, str) else ""
+        )
         # Effektiven Threshold vom Coordinator holen, falls verfügbar
         if hasattr(self.coordinator, "get_effective_stale_seconds"):
             try:
-                stale_after = int(self.coordinator.get_effective_stale_seconds(self.entity_data.get("device_id"), device_type))
+                if device_id:
+                    stale_after = int(
+                        self.coordinator.get_effective_stale_seconds(
+                            device_id, device_type
+                        )
+                    )
             except Exception:
                 pass
         elif hasattr(self.coordinator, "get_stale_after_seconds"):
@@ -930,10 +1007,24 @@ class SensorBridgeSensor(SensorEntity):
                 self.hass, self.hass.config.language, "entity", [DOMAIN]
             )
 
-            # Korrekte Struktur basierend auf de.json:
-            # entity.sensor.{sensor_name}.name
-            entity_translations = translations.get("entity", {})
-            sensor_translations = entity_translations.get("sensor", {})
+            entity_translations = translations.get("entity")
+            sensor_translations: dict[str, Any] = {}
+            if isinstance(entity_translations, dict):
+                nested_sensors = entity_translations.get("sensor")
+                if isinstance(nested_sensors, dict):
+                    sensor_translations = nested_sensors
+            else:
+                prefix = f"component.{DOMAIN}.entity.sensor."
+                sensor_translations = {
+                    key.removeprefix(prefix).removesuffix(".name"): {
+                        "name": value
+                    }
+                    for key, value in translations.items()
+                    if isinstance(key, str)
+                    and isinstance(value, str)
+                    and key.startswith(prefix)
+                    and key.endswith(".name")
+                }
 
             _LOGGER.info(
                 "=== TRANSLATION TEST für %s ===", self._attr_unique_id

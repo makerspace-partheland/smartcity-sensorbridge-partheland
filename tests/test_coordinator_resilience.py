@@ -1,17 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import ssl
 import threading
+import time
 from contextlib import suppress
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import paho.mqtt.client as mqtt
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.sensorbridge_partheland import async_remove_entry
 from custom_components.sensorbridge_partheland.const import (
     CONF_SELECTED_DEVICES,
     CONF_SELECTED_MEDIAN_ENTITIES,
@@ -274,6 +278,175 @@ async def test_mqtt_update_failure_keeps_old_data_and_reports_failure(hass):
     assert coordinator.last_update_success is False
     assert coordinator.data == {"device-a": {"temperature": 20}}
     await coordinator.async_shutdown()
+
+
+async def test_mqtt_state_restores_fresh_values_after_coordinator_reload(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-fresh",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    first = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    first._sensor_data = {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+    first._device_received_at = {"LDDS75_Naunhof_1": time.time() - 4 * 60}
+    first._mqtt_state_dirty = True
+    await first._async_save_mqtt_state()
+
+    restored = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    await restored._async_restore_mqtt_state()
+
+    last_seen = restored.get_device_last_seen("LDDS75_Naunhof_1")
+    assert restored.data == {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+    assert last_seen is not None
+    assert time.monotonic() - last_seen < 5 * 60
+
+
+async def test_mqtt_state_keeps_elapsed_offline_time_after_reload(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-expired",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    first = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    first._sensor_data = {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+    first._device_received_at = {"LDDS75_Naunhof_1": time.time() - 95 * 60}
+    first._mqtt_state_dirty = True
+    await first._async_save_mqtt_state()
+
+    restored = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    await restored._async_restore_mqtt_state()
+
+    last_seen = restored.get_device_last_seen("LDDS75_Naunhof_1")
+    assert last_seen is not None
+    assert time.monotonic() - last_seen >= 95 * 60
+
+
+async def test_mqtt_state_does_not_restore_without_saved_data(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-empty",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    coordinator = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+
+    await coordinator._async_restore_mqtt_state()
+
+    assert coordinator.data == {}
+    assert coordinator.get_device_last_seen("LDDS75_Naunhof_1") is None
+
+
+async def test_mqtt_restore_does_not_overwrite_newer_received_data(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-newer",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    first = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    first._sensor_data = {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+    first._device_received_at = {"LDDS75_Naunhof_1": time.time() - 4 * 60}
+    first._mqtt_state_dirty = True
+    await first._async_save_mqtt_state()
+
+    restored = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    restored._sensor_data = {"LDDS75_Naunhof_1": {"water_level": 31.4}}
+    restored._device_received_at = {"LDDS75_Naunhof_1": time.time()}
+    await restored._async_restore_mqtt_state()
+
+    assert restored.data == {"LDDS75_Naunhof_1": {"water_level": 31.4}}
+
+
+async def test_mqtt_restore_ignores_removed_source(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-selection",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    first = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    first._sensor_data = {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+    first._device_received_at = {"LDDS75_Naunhof_1": time.time()}
+    first._mqtt_state_dirty = True
+    await first._async_save_mqtt_state()
+
+    removed = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id=entry.entry_id,
+        data={CONF_SELECTED_DEVICES: []},
+    )
+    restored = _coordinator(hass, removed, Mock(), RecoveringMQTTService())
+    await restored._async_restore_mqtt_state()
+
+    assert restored.data == {}
+
+
+async def test_removing_a_config_entry_deletes_its_persisted_mqtt_state(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-remove-entry",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    coordinator = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    coordinator._sensor_data = {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+    coordinator._device_received_at = {"LDDS75_Naunhof_1": time.time()}
+    coordinator._mqtt_state_dirty = True
+    await coordinator._async_save_mqtt_state()
+
+    await async_remove_entry(hass, entry)
+
+    restored = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    await restored._async_restore_mqtt_state()
+
+    assert restored.data == {}
+
+
+async def test_mqtt_state_uses_the_native_final_write_for_pending_data(hass):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-final-write",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    coordinator = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    coordinator._sensor_data = {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+    coordinator._device_received_at = {"LDDS75_Naunhof_1": time.time()}
+    coordinator._mqtt_state_dirty = True
+    coordinator._mqtt_state_save_scheduled = True
+    coordinator._mqtt_state_store.async_delay_save(
+        coordinator._serialize_mqtt_state,
+        30,
+    )
+
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+
+    assert coordinator._mqtt_state_save_scheduled is False
+    restored = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    await restored._async_restore_mqtt_state()
+    assert restored.data == {"LDDS75_Naunhof_1": {"water_level": 30.1}}
+
+
+async def test_mqtt_state_schedules_one_native_save_per_window(hass, mocker):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id="mqtt-restore-save-window",
+        data={CONF_SELECTED_DEVICES: ["LDDS75_Naunhof_1"]},
+    )
+    entry.add_to_hass(hass)
+    coordinator = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
+    coordinator.entity_factory.create_entities_for_device = AsyncMock(
+        return_value=[]
+    )
+    delayed_save = mocker.spy(coordinator._mqtt_state_store, "async_delay_save")
+
+    await coordinator.update_sensor_data("LDDS75_Naunhof_1", {"water_level": 30.1})
+    await coordinator.update_sensor_data("LDDS75_Naunhof_1", {"water_level": 30.2})
+
+    assert delayed_save.call_count == 1
 
 
 async def test_mqtt_topic_setup_is_idempotent_and_deduplicated(hass):
@@ -650,6 +823,31 @@ async def test_mqtt_overload_keeps_latest_message_for_each_topic(hass):
         ("topic/a", b"latest-a"),
         ("topic/b", b"latest-b"),
     ]
+
+
+@pytest.mark.parametrize("with_timestamp", [True, False])
+async def test_mqtt_preserves_hourly_measurement_before_rssi(hass, with_timestamp):
+    service = MQTTService(hass, Mock(), "entry-a")
+    messages = []
+    topic = "sensoren/LDDS75_Naunhof_1"
+
+    async def collect(received_topic, payload):
+        messages.append((received_topic, payload))
+
+    service._callbacks[topic] = collect
+    common = {"timestamp": 1796939689} if with_timestamp else {}
+    reading = json.dumps({**common, "fields": {"water_level": 458}}).encode()
+    signal = json.dumps({**common, "fields": {"rssi": -111}}).encode()
+    for payload in (reading, signal, signal):
+        service._on_message(Mock(), None, Mock(topic=topic, payload=payload))
+
+    service._start_message_processor()
+    try:
+        await _wait_for_messages(messages, 1)
+    finally:
+        await service._stop_message_processor()
+
+    assert messages == [(topic, reading)]
 
 
 async def test_mqtt_uses_one_message_processor_task(hass, mocker):

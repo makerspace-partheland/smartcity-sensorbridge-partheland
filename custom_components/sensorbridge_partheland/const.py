@@ -15,7 +15,6 @@ VERSION: Final[str] = "0.1.0"
 
 # Platforms
 PLATFORMS: Final[list[Platform]] = [
-    Platform.DEVICE_TRACKER,
     Platform.SENSOR,
 ]
 

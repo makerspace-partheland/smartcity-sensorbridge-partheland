@@ -14,13 +14,13 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
+    EntityCategory,
     PERCENTAGE,
     UnitOfPrecipitationDepth,
     UnitOfSpeed,
     UnitOfTemperature,
 )
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
@@ -268,8 +268,15 @@ class GeoBoxBrandisSensor(
         if not data:
             return None
         if self._description.key == "measurement_time":
-            return data["measurement_time"]
-        return data["values"].get(self._description.key)
+            value = data.get("measurement_time")
+            return value if isinstance(value, datetime) else None
+        values = data.get("values")
+        if not isinstance(values, dict):
+            return None
+        value = values.get(self._description.key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
 
     @property
     def available(self) -> bool:
@@ -282,4 +289,5 @@ class GeoBoxBrandisSensor(
             or not self.coordinator.data
         ):
             return None
-        return self.coordinator.data["last_reset"]
+        last_reset = self.coordinator.data.get("last_reset")
+        return last_reset if isinstance(last_reset, datetime) else None

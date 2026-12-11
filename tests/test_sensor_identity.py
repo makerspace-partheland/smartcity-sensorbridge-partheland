@@ -4,6 +4,8 @@ import logging
 from datetime import timedelta
 from unittest.mock import AsyncMock, Mock
 
+import time
+
 import pytest
 
 from homeassistant.helpers import entity_registry as er
@@ -161,6 +163,7 @@ async def test_reload_preserves_registry_identity_without_suffix_drift(hass):
         assert first_sensor.entity_id == "sensor.station_brandis_temperature"
         assert first_registry_entry is not None
         assert first_registry_entry.unique_id == "station_temperature"
+        assert first_registry_entry.original_name == "Temperatur"
         assert first_registry_entry.suggested_object_id is None
         assert first_registry_entry.object_id_base == "temperature"
 
@@ -179,9 +182,42 @@ async def test_reload_preserves_registry_identity_without_suffix_drift(hass):
         assert reloaded_registry_entry.unique_id == (
             first_registry_entry.unique_id
         )
+        assert reloaded_registry_entry.original_name == "Temperatur"
         assert reloaded_registry_entry.suggested_object_id is None
         assert reloaded_registry_entry.object_id_base == "temperature"
     finally:
         await platform.async_reset()
         if reloaded_platform is not None:
             await reloaded_platform.async_reset()
+
+async def test_hourly_parthe_status_uses_station_timeout_and_transport_state(hass):
+    from custom_components.sensorbridge_partheland.config_service import ConfigService
+
+    station = "LDDS75_Naunhof_1"
+    availability = await ConfigService(hass).get_availability_config()
+    limit = availability["per_device"][station]
+    assert limit == 90 * 60
+    coordinator, service = _sensor_dependencies(hass)
+    coordinator.get_effective_stale_seconds.return_value = limit
+    coordinator.mqtt_service.subscriptions_ready = True
+    meta = SensorBridgeSensor(
+        coordinator, {"device_id": station, "sensor_type": "__device_meta"}, service
+    )
+    level = SensorBridgeSensor(
+        coordinator, {"device_id": station, "sensor_type": "water_level"}, service
+    )
+    coordinator.get_device_last_seen.return_value = None
+    assert meta.native_value is None
+    assert level.available
+    for minutes in (60, 89):
+        coordinator.get_device_last_seen.return_value = time.monotonic() - minutes * 60
+        assert meta.native_value == "Online"
+        assert level.available
+    coordinator.mqtt_service.is_connected = False
+    assert meta.native_value == "Offline"
+    assert not level.available
+    coordinator.mqtt_service.is_connected = True
+    assert meta.native_value == "Online"
+    coordinator.get_device_last_seen.return_value = time.monotonic() - 91 * 60
+    assert meta.native_value == "Veraltet"
+    assert not level.available

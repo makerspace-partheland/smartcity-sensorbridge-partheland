@@ -190,3 +190,46 @@ async def test_unload_cancels_pending_catalog_request(hass, sensor_entry):
     sensor_entry.refresh()
     await hass.async_block_till_done(wait_background_tasks=True)
     sensor_entry.api.assert_not_awaited()
+
+
+async def test_setup_removes_previously_registered_technical_water_level_fields(
+    hass,
+):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SELECTED_DEVICES: ["parthe"]},
+    )
+    entry.add_to_hass(hass)
+    service = ConfigService(hass)
+    service._catalog = [
+        {
+            "id": "parthe",
+            "name": "Parthe 1",
+            "type": "WaterLevel",
+            "sensors": ["water_level", "latitude", "longitude"],
+            "sensor_metadata": {},
+        }
+    ]
+    registry = er.async_get(hass)
+    water_level = registry.async_get_or_create(
+        "sensor", DOMAIN, "parthe_water_level", config_entry=entry
+    )
+    latitude = registry.async_get_or_create(
+        "sensor", DOMAIN, "parthe_latitude", config_entry=entry
+    )
+    longitude = registry.async_get_or_create(
+        "sensor", DOMAIN, "parthe_longitude", config_entry=entry
+    )
+
+    legacy_battery = registry.async_get_or_create(
+        "sensor", DOMAIN, "parthe_Bat_V", config_entry=entry
+    )
+
+    await sensor._async_remove_excluded_sensor_entities(
+        hass, entry, ("parthe",), service
+    )
+
+    assert registry.async_get(water_level.entity_id) is not None
+    assert registry.async_get(latitude.entity_id) is None
+    assert registry.async_get(longitude.entity_id) is None
+    assert registry.async_get(legacy_battery.entity_id) is None

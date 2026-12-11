@@ -41,4 +41,4 @@ class SensorBridgeRuntimeData:
     )
 
 
-SensorBridgeConfigEntry = ConfigEntry[SensorBridgeRuntimeData]
+SensorBridgeConfigEntry = ConfigEntry[SensorBridgeRuntimeData | None]

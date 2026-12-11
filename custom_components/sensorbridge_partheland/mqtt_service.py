@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
+import json
 import logging
 import ssl
 import threading
@@ -15,6 +16,9 @@ import uuid
 from typing import Any, Dict, Optional
 
 import paho.mqtt.client as mqtt
+from paho.mqtt.enums import CallbackAPIVersion
+from paho.mqtt.properties import Properties
+from paho.mqtt.reasoncodes import ReasonCode
 from homeassistant.core import HomeAssistant
 
 from .const import (
@@ -39,9 +43,29 @@ class MQTTSubscriptionError(RuntimeError):
     """Der Broker hat ein erforderliches Abonnement nicht bestätigt."""
 
 
+def _payload_fields(payload: bytes) -> dict[str, Any]:
+    """Liest die Telegraf-Felder zweier um denselben Pufferplatz konkurrierender Nachrichten."""
+    try:
+        message = json.loads(payload)
+    except (ValueError, RecursionError):
+        return {}
+    fields = message.get("fields") if isinstance(message, dict) else None
+    return fields if isinstance(fields, dict) else {}
+
+
+def _keep_pending_reading(pending: bytes, incoming: bytes) -> bool:
+    fields = _payload_fields(incoming)
+    if not fields or not all("rssi" in key.lower() for key in fields):
+        return False
+    return any(
+        "rssi" not in key.lower() and isinstance(value, (int, float))
+        for key, value in _payload_fields(pending).items()
+    )
+
+
 class MQTTService(MQTTServiceProtocol):
     """HA 2025 MQTT Service für reine Connection-Verwaltung."""
-    
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -73,8 +97,10 @@ class MQTTService(MQTTServiceProtocol):
         self._broker_url: Optional[str] = None
         self._broker_port: Optional[int] = None
         self._ws_path: str = "/"  # Default WebSocket path
-        self._event_queue: asyncio.Queue = asyncio.Queue()
-        self._event_processor_task: Optional[asyncio.Task] = None
+        self._event_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = (
+            asyncio.Queue()
+        )
+        self._event_processor_task: Optional[asyncio.Task[None]] = None
         self._message_lock = threading.Lock()
         self._pending_messages: Dict[
             str, tuple[Callable[[str, Any], Awaitable[None]], bytes]
@@ -82,7 +108,7 @@ class MQTTService(MQTTServiceProtocol):
         self._queued_message_topics: set[str] = set()
         self._message_topics: deque[str] = deque()
         self._message_ready = asyncio.Event()
-        self._message_processor_task: Optional[asyncio.Task] = None
+        self._message_processor_task: Optional[asyncio.Task[None]] = None
         self._ssl_context: Optional[ssl.SSLContext] = None
         self._keepalive: int = 60
         self._reconnect_min_delay: int = 1
@@ -93,7 +119,7 @@ class MQTTService(MQTTServiceProtocol):
         self._force_client_recreation = False
         self._replacing_client = False
         self._stopping = False
-    
+
     async def connect(self) -> bool:
         """Verbindet zum MQTT-Broker."""
         if self._abandoned_connect_pending():
@@ -263,7 +289,7 @@ class MQTTService(MQTTServiceProtocol):
 
             # MQTT Client erstellen (Callback API Version 2)
             self.client = mqtt.Client(
-                callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+                callback_api_version=CallbackAPIVersion.VERSION2,
                 client_id=self._client_id,
                 protocol=mqtt.MQTTv311 if MQTT_VERSION == 4 else mqtt.MQTTv5,
                 transport="websockets"
@@ -357,11 +383,11 @@ class MQTTService(MQTTServiceProtocol):
             return False
         thread = getattr(self.client, "_thread", None)
         return bool(thread is not None and thread.is_alive())
-    
+
     def _create_ssl_context(self) -> ssl.SSLContext:
         """Erstellt SSL-Context im Executor (vermeidet Blocking im Event Loop)."""
         return ssl.create_default_context()
-    
+
     def _parse_broker_url(self, broker_url: str) -> tuple[str, int]:
         """Parst die Broker-URL und gibt Host und Port zurück."""
         try:
@@ -370,27 +396,27 @@ class MQTTService(MQTTServiceProtocol):
                 # WebSocket URL: wss://host:port/path
                 url_parts = broker_url.replace("wss://", "").split("/", 1)
                 host_port = url_parts[0].split(":")
-                
+
                 if len(host_port) == 2:
                     host = host_port[0]
                     port = int(host_port[1])
                 else:
                     host = host_port[0]
                     port = 443  # Default WebSocket Port
-                
+
                 # Pfad extrahieren (falls vorhanden)
                 path = "/" + url_parts[1] if len(url_parts) > 1 else "/"
                 self._ws_path = path
-                
+
                 _LOGGER.debug("Parsed WebSocket: Host=%s, Port=%d, Path=%s", host, port, path)
                 return host, port
             else:
                 raise ValueError(f"Unsupported broker URL format: {broker_url}")
-                
+
         except Exception as e:
             _LOGGER.error("Fehler beim Parsen der Broker-URL %s: %s", broker_url, e)
             raise ValueError(f"Invalid broker URL: {broker_url}")
-    
+
     async def disconnect(self) -> None:
         """Trennt die MQTT-Verbindung."""
         self._stopping = True
@@ -449,7 +475,7 @@ class MQTTService(MQTTServiceProtocol):
                 self._loop_started = False
                 self._active_subscriptions.clear()
                 self._fail_pending_subscriptions()
-    
+
     async def subscribe(
         self,
         topic: str,
@@ -588,7 +614,7 @@ class MQTTService(MQTTServiceProtocol):
     async def restore_subscriptions(self) -> bool:
         """Stellt alle vorgemerkten Topic-Abonnements wieder her."""
         return await self._resubscribe_all()
-    
+
     async def unsubscribe(self, topic: str) -> None:
         """Deabonniert ein MQTT-Topic."""
         async with self._subscription_lock:
@@ -617,7 +643,7 @@ class MQTTService(MQTTServiceProtocol):
                     "Fehler beim Deabonnieren von Topic %s: %s", topic, e
                 )
                 raise
-    
+
     @property
     def is_connected(self) -> bool:
         """Gibt zurück ob die MQTT-Verbindung aktiv ist."""
@@ -639,7 +665,14 @@ class MQTTService(MQTTServiceProtocol):
         except (TypeError, ValueError):
             return str(value)
 
-    def _on_connect(self, client: mqtt.Client, userdata: Any, flags: Dict, reason_code, properties=None) -> None:
+    def _on_connect(
+        self,
+        client: mqtt.Client,
+        userdata: Any,
+        flags: mqtt.ConnectFlags,
+        reason_code: ReasonCode,
+        properties: Properties | None = None,
+    ) -> None:
         """Callback für MQTT-Verbindung (API Version 2)."""
         if client is not self.client or self._stopping or self._abandoned_connect_pending():
             return
@@ -679,8 +712,15 @@ class MQTTService(MQTTServiceProtocol):
                     _LOGGER.error("Client-ID möglicherweise bereits in Verwendung - generiere neue ID")
                     # Neue Client-ID generieren für nächsten Versuch
                     self._client_id = f"{CLIENT_ID_PREFIX}{uuid.uuid4().hex[:8]}"
-    
-    def _on_disconnect(self, client: mqtt.Client, userdata: Any, flags, reason_code, properties=None) -> None:
+
+    def _on_disconnect(
+        self,
+        client: mqtt.Client,
+        userdata: Any,
+        flags: mqtt.DisconnectFlags,
+        reason_code: ReasonCode,
+        properties: Properties | None = None,
+    ) -> None:
         """Callback für MQTT-Trennung (API Version 2)."""
         if client is not self.client:
             return
@@ -707,7 +747,7 @@ class MQTTService(MQTTServiceProtocol):
             }
             msg = reason_map.get(reason_code_value, f"RC: {reason_code_value}")
             _LOGGER.warning("MQTT-Verbindung unerwartet getrennt (%s)", msg)
-        
+
         # Thread-sicher: Event in Queue einreihen über Event Loop
         if not self._stopping:
             self.hass.loop.call_soon_threadsafe(
@@ -762,7 +802,7 @@ class MQTTService(MQTTServiceProtocol):
             self._subscription_results.clear()
             self._subscription_expected_mids.clear()
             self._subscription_unregistered_mids.clear()
-    
+
     def _on_message(self, client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
         """Callback für MQTT-Nachrichten."""
         topic = msg.topic
@@ -789,6 +829,10 @@ class MQTTService(MQTTServiceProtocol):
                 return
 
             replacing = topic in self._pending_messages
+            if replacing and topic.startswith("sensoren/"):
+                _, pending = self._pending_messages[topic]
+                if _keep_pending_reading(pending, payload):
+                    return
             self._pending_messages[topic] = (callback, payload)
             if topic not in self._queued_message_topics:
                 self._queued_message_topics.add(topic)
@@ -821,7 +865,7 @@ class MQTTService(MQTTServiceProtocol):
                         "Fehler bei Re-Subscription für %s: %s", topic, e
                     )
             return success and self.subscriptions_ready
-    
+
     async def _execute_callback_safe(
         self,
         callback: Callable[[str, Any], Awaitable[None]],
@@ -892,26 +936,26 @@ class MQTTService(MQTTServiceProtocol):
                     continue
                 callback, payload = message
                 await self._execute_callback_safe(callback, topic, payload)
-    
+
     def _queue_event(self, event_type: str, event_data: Any) -> None:
         """Thread-sicher: Event in Queue einreihen."""
         try:
             self._event_queue.put_nowait((event_type, event_data))
         except asyncio.QueueFull:
             _LOGGER.warning("Event-Queue voll, ignoriere %s-Event", event_type)
-    
+
     def _start_event_processor(self) -> None:
         """Startet den Event-Processor."""
         if self._event_processor_task and not self._event_processor_task.done():
             return
-        
+
         self._event_processor_task = self.hass.async_create_background_task(
             self._process_events(),
             f"{DOMAIN} MQTT events {self.entry_id}",
             eager_start=False,
         )
         _LOGGER.debug("Event-Processor gestartet")
-    
+
     async def _stop_event_processor(self) -> None:
         """Stoppt den Event-Processor."""
         task = self._event_processor_task
@@ -926,7 +970,7 @@ class MQTTService(MQTTServiceProtocol):
         if self._event_processor_task is task:
             self._event_processor_task = None
         _LOGGER.debug("Event-Processor beendet")
-    
+
     async def _process_events(self) -> None:
         """Verarbeitet Events aus der Queue."""
         try:
@@ -937,7 +981,7 @@ class MQTTService(MQTTServiceProtocol):
                     event_type, event_data = await asyncio.wait_for(
                         self._event_queue.get(), timeout=1.0
                     )
-                    
+
                     # Event verarbeiten - mit robusteren Null-Checks
                     if event_type == "connect":
                         if self.hass is not None and hasattr(self.hass, 'bus') and self.hass.bus is not None:
@@ -969,17 +1013,17 @@ class MQTTService(MQTTServiceProtocol):
                             _LOGGER.warning("Home Assistant Bus nicht verfügbar für Disconnect-Event")
                     else:
                         _LOGGER.warning("Unbekannter Event-Typ: %s", event_type)
-                    
+
                     # Event als verarbeitet markieren
                     self._event_queue.task_done()
-                    
+
                 except asyncio.TimeoutError:
                     # Timeout - weiter machen
                     continue
                 except Exception as e:
                     _LOGGER.error("Fehler beim Verarbeiten von Event %s: %s", 
                                 event_type or "unbekannt", e)
-                    
+
         except asyncio.CancelledError:
             _LOGGER.debug("Event-Processor beendet")
         except Exception as e:
