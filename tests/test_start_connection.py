@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import PropertyMock
@@ -48,6 +49,8 @@ def mqtt_startup(mocker):
             raise MQTTConnectionError("MQTT CONNACK not received")
         if not status.subscribed:
             raise MQTTSubscriptionError("MQTT SUBACK not received")
+        service._active_subscriptions.add(_TOPIC)
+        service._topic_confirmed_at[_TOPIC] = time.monotonic()
 
     verification = mocker.patch.object(
         MQTTService, "async_verify_subscriptions", autospec=True, side_effect=verify

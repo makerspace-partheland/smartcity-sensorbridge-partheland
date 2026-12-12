@@ -42,6 +42,7 @@ from .runtime import SensorBridgeConfigEntry, entry_settings
 from .translation_helper import sensor_translation_key
 
 _LOGGER = logging.getLogger(__name__)
+PARALLEL_UPDATES = 0
 _CATALOG_REFRESH_INTERVAL = timedelta(minutes=15)
 
 
@@ -785,59 +786,8 @@ class SensorBridgeSensor(SensorEntity):
             raw_sensor_name if isinstance(raw_sensor_name, str) else None
         )
 
-        # Meta-Entity: Online/Stale/Offline Status
         if sensor_name == "__device_meta":
-            # Als textueller Sensor behandeln
-            self._attr_device_class = None
-            self._attr_native_unit_of_measurement = None
-            # MQTT verbunden?
-            mqtt_connected = False
-            try:
-                mqtt_connected = bool(self.coordinator.mqtt_service.is_connected)
-            except Exception:
-                mqtt_connected = False
-
-            # Last Seen und Threshold
-            last_seen = None
-            try:
-                if device_id and hasattr(
-                    self.coordinator, "get_device_last_seen"
-                ):
-                    last_seen = self.coordinator.get_device_last_seen(device_id)
-            except Exception:
-                last_seen = None
-
-            # Threshold bestimmen
-            stale_after = 300
-            try:
-                raw_device_type = self.entity_data.get("attributes", {}).get(
-                    "device_type"
-                )
-                device_type = (
-                    raw_device_type if isinstance(raw_device_type, str) else ""
-                )
-                if device_id and hasattr(
-                    self.coordinator, "get_effective_stale_seconds"
-                ):
-                    stale_after = int(
-                        self.coordinator.get_effective_stale_seconds(
-                            device_id, device_type
-                        )
-                    )
-            except Exception:
-                pass
-
-            # Statuslogik
-            if not mqtt_connected:
-                return "Offline"
-            if last_seen is None:
-                return None
-            import time as _t
-            return (
-                "Online"
-                if (_t.monotonic() - last_seen) <= stale_after
-                else "Veraltet"
-            )
+            return self._source_status()
 
         if not device_id or not sensor_name:
             return None
@@ -893,57 +843,21 @@ class SensorBridgeSensor(SensorEntity):
             pass
         return attrs
 
+    def _source_status(self) -> str | None:
+        device_id = self.entity_data.get("device_id")
+        if not isinstance(device_id, str):
+            return "Offline"
+        device_type = self.entity_data.get("attributes", {}).get("device_type")
+        return self.coordinator.source_status(
+            device_id, device_type if isinstance(device_type, str) else None
+        )
+
     @property
     def available(self) -> bool:
-        """Gibt zurück ob der Sensor verfügbar ist."""
-        # Meta-Entity soll immer verfügbar sein, Status steckt im State
+        """Der Gerätestatus bleibt auch bei einer Empfangsstörung lesbar."""
         if self.entity_data.get("sensor_type") == "__device_meta":
             return True
-        # Globaler Coordinator-Status und MQTT-Verbindung
-        if not self.coordinator.last_update_success:
-            return False
-        try:
-            mqtt = self.coordinator.mqtt_service
-            if not mqtt.is_connected or not mqtt.subscriptions_ready:
-                return False
-        except Exception:
-            # Fallback auf Coordinator-State
-            return False
-
-        # Stale-Detection pro Gerät
-        raw_device_id = self.entity_data.get("device_id")
-        device_id = raw_device_id if isinstance(raw_device_id, str) else None
-        last_seen = None
-        if device_id and hasattr(self.coordinator, "get_device_last_seen"):
-            last_seen = self.coordinator.get_device_last_seen(device_id)
-        if last_seen is None:
-            # Noch keine Daten empfangen → nicht als unavailable markieren
-            return True
-        stale_after = 300
-        # Gerätetyp bestimmen (für per-type Stale)
-        raw_device_type = self.entity_data.get("attributes", {}).get(
-            "device_type"
-        )
-        device_type = (
-            raw_device_type if isinstance(raw_device_type, str) else ""
-        )
-        # Effektiven Threshold vom Coordinator holen, falls verfügbar
-        if hasattr(self.coordinator, "get_effective_stale_seconds"):
-            try:
-                if device_id:
-                    stale_after = int(
-                        self.coordinator.get_effective_stale_seconds(
-                            device_id, device_type
-                        )
-                    )
-            except Exception:
-                pass
-        elif hasattr(self.coordinator, "get_stale_after_seconds"):
-            try:
-                stale_after = int(self.coordinator.get_stale_after_seconds())
-            except Exception:
-                pass
-        return (time.monotonic() - last_seen) <= stale_after
+        return self._source_status() in (None, "Online")
 
     async def async_will_remove_from_hass(self) -> None:
         """Wird aufgerufen wenn Entity aus Home Assistant entfernt wird."""

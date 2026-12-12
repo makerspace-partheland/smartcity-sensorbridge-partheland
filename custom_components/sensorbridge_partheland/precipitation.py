@@ -72,7 +72,7 @@ def parse_dwd_precipitation(
                     raise PrecipitationDataError(
                         "DWD-Niederschlagsdatei ist entpackt zu groß"
                     )
-                rows = _read_rows(member_data, station_id)
+                rows, invalid_timestamps = _read_rows(member_data, station_id)
     except (BadZipFile, OSError, UnicodeError, csv.Error) as err:
         raise PrecipitationDataError(
             "DWD-Niederschlagsarchiv konnte nicht gelesen werden"
@@ -85,15 +85,27 @@ def parse_dwd_precipitation(
     if current.tzinfo is None:
         raise PrecipitationDataError("Aktuelle Zeit benötigt eine Zeitzone")
     latest_time = rows[-1][0]
+    if invalid_timestamps:
+        latest_time = max(latest_time, max(invalid_timestamps))
     if current.astimezone(UTC) - latest_time > _STALE_AFTER:
         raise PrecipitationDataError("DWD-Niederschlagsdaten sind veraltet")
     if latest_time > current.astimezone(UTC):
         raise PrecipitationDataError("DWD-Niederschlagsdaten liegen in der Zukunft")
 
-    last_hour_rows = rows[-12:]
+    last_hour_start = latest_time - timedelta(minutes=55)
+    last_hour_rows = [
+        row for row in rows if last_hour_start <= row[0] <= latest_time
+    ]
     last_hour = (
         round(sum(value for _, value in last_hour_rows), 2)
-        if len(last_hour_rows) == 12 and _is_contiguous(last_hour_rows)
+        if (
+            len(last_hour_rows) == 12
+            and _is_contiguous(last_hour_rows)
+            and not any(
+                last_hour_start <= timestamp <= latest_time
+                for timestamp in invalid_timestamps
+            )
+        )
         else None
     )
 
@@ -107,6 +119,7 @@ def parse_dwd_precipitation(
             today_rows
             and today_rows[0][0] == midnight_utc + _INTERVAL
             and _is_contiguous(today_rows)
+            and not any(timestamp > midnight_utc for timestamp in invalid_timestamps)
         )
         else None
     )
@@ -119,7 +132,9 @@ def parse_dwd_precipitation(
     }
 
 
-def _read_rows(raw: bytes, station_id: str) -> list[tuple[datetime, float]]:
+def _read_rows(
+    raw: bytes, station_id: str
+) -> tuple[list[tuple[datetime, float]], set[datetime]]:
     text = TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="")
     reader = csv.DictReader(text, delimiter=";")
     expected = {
@@ -135,25 +150,32 @@ def _read_rows(raw: bytes, station_id: str) -> list[tuple[datetime, float]]:
         raise PrecipitationDataError("DWD-Niederschlagsdatei hat unerwartete Spalten")
 
     rows: list[tuple[datetime, float]] = []
+    invalid_timestamps: set[datetime] = set()
     for row in reader:
-        if row["STATIONS_ID"].strip().lstrip("0") != station_id.lstrip("0"):
+        station = row.get("STATIONS_ID")
+        if (
+            not isinstance(station, str)
+            or station.strip().lstrip("0") != station_id.lstrip("0")
+        ):
+            continue
+        try:
+            timestamp = datetime.strptime(
+                str(row["MESS_DATUM"]).strip(), "%Y%m%d%H%M"
+            ).replace(tzinfo=UTC)
+        except (KeyError, TypeError, ValueError):
             continue
         try:
             count = int(row["RS_COUNT_05"])
             value = float(row["RS_05"])
-            timestamp = datetime.strptime(
-                row["MESS_DATUM"].strip(), "%Y%m%d%H%M"
-            ).replace(tzinfo=UTC)
-        except (TypeError, ValueError) as err:
-            raise PrecipitationDataError(
-                "DWD-Niederschlagsdatei enthält ungültige Messwerte"
-            ) from err
+        except (KeyError, TypeError, ValueError):
+            invalid_timestamps.add(timestamp)
+            continue
         if count != 5 or value == -999:
+            invalid_timestamps.add(timestamp)
             continue
         if value < 0 or not math.isfinite(value):
-            raise PrecipitationDataError(
-                "DWD-Niederschlagsdatei enthält ungültige Niederschlagswerte"
-            )
+            invalid_timestamps.add(timestamp)
+            continue
         rows.append((timestamp, value))
 
     rows.sort(key=lambda item: item[0])
@@ -161,7 +183,7 @@ def _read_rows(raw: bytes, station_id: str) -> list[tuple[datetime, float]]:
         raise PrecipitationDataError(
             "DWD-Niederschlagsdatei enthält doppelte Zeitstempel"
         )
-    return rows
+    return rows, invalid_timestamps
 
 
 def _is_contiguous(rows: list[tuple[datetime, float]]) -> bool:
@@ -236,11 +258,7 @@ class DwdPrecipitationSensor(
 
     @property
     def available(self) -> bool:
-        return (
-            super().available
-            and bool(self.coordinator.data)
-            and self.coordinator.data.get(self._period) is not None
-        )
+        return super().available and bool(self.coordinator.data)
 
     @property
     def last_reset(self) -> datetime | None:

@@ -650,20 +650,10 @@ class ConfigService(ConfigServiceProtocol):
             return {}
 
     async def debug_translations(self) -> Dict[str, Any]:
-        """Debug-Methode um die Translation-Ladung zu überprüfen."""
+        """Gibt Ladefehler zur einmaligen Meldung an die Diagnoseaktion weiter."""
         try:
             from .translation_helper import TranslationHelper
 
-            translation_helper = TranslationHelper(self.hass)
-            debug_info = await translation_helper.debug_translations()
-
-            # Zusätzliche Info: Verfügbare Sensor-Namen
-            sensor_names = await self.get_sensor_names()
-            debug_info["config_service_sensor_names"] = sensor_names
-
-            _LOGGER.info("ConfigService Translation Debug: %s", debug_info)
-            return debug_info
-
-        except Exception as e:
-            _LOGGER.error("Fehler beim Debug der Übersetzungen im ConfigService: %s", e)
-            return {"error": str(e)}
+            return await TranslationHelper(self.hass).debug_translations()
+        except Exception as err:
+            return {"error": str(err)}

@@ -83,24 +83,11 @@ def parse_dwd_pollen(
     pollen = region["Pollen"]
     for species_key, dwd_key in POLLEN_SPECIES.items():
         forecast = pollen.get(dwd_key)
-        if not isinstance(forecast, dict):
-            raise PollenDataError(f"DWD-Pollenart fehlt: {dwd_key}")
-
         values: dict[str, str | None] = {}
         for period in ("today", "tomorrow", "dayafter_to"):
-            raw = forecast.get(period)
-            if not isinstance(raw, str):
-                raise PollenDataError(
-                    f"Ungültiger DWD-Pollenwert für {dwd_key}/{period}"
-                )
-            if raw == "-1":
-                values[period] = None
-            elif raw in _POLLEN_LEVELS:
-                values[period] = _POLLEN_LEVELS[raw]
-            else:
-                raise PollenDataError(
-                    f"Unbekannter DWD-Pollenwert für {dwd_key}/{period}: {raw}"
-                )
+            raw = forecast.get(period) if isinstance(forecast, dict) else None
+            raw = raw if isinstance(raw, str) else None
+            values[period] = _POLLEN_LEVELS.get(raw) if raw is not None else None
             values[f"{period}_raw"] = raw
         species[species_key] = values
 
@@ -176,11 +163,16 @@ class DwdPollenSensor(
         data = self.coordinator.data
         if not data:
             return {}
-        forecast = data["species"][self._species_key]
+        species = data.get("species")
+        if not isinstance(species, dict):
+            return {}
+        forecast = species.get(self._species_key)
+        if not isinstance(forecast, dict):
+            return {}
         return {
-            "level_raw": forecast["today_raw"],
-            "tomorrow": forecast["tomorrow_raw"],
-            "day_after_tomorrow": forecast["dayafter_to_raw"],
-            "last_update": data["last_update"],
-            "next_update": data["next_update"],
+            "level_raw": forecast.get("today_raw"),
+            "tomorrow": forecast.get("tomorrow_raw"),
+            "day_after_tomorrow": forecast.get("dayafter_to_raw"),
+            "last_update": data.get("last_update"),
+            "next_update": data.get("next_update"),
         }

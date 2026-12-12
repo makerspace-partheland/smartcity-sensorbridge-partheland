@@ -2,7 +2,7 @@
   "domain": "sensorbridge_partheland",
   "name": "SmartCity SensorBridge Partheland",
   "codeowners": [
-    "@makerspace-partheland"
+    "@makerspace-partheland/devops"
   ],
   "config_flow": true,
   "dependencies": [],

@@ -144,6 +144,14 @@ class MQTTServiceProtocol(Protocol):
         """Gibt zurück, ob alle gewünschten Topics abonniert sind."""
         ...
 
+    def is_topic_active(self, topic: str) -> bool:
+        """Gibt zurück, ob ein einzelnes Topic derzeit bestätigt ist."""
+        ...
+
+    def topic_confirmed_at(self, topic: str) -> float | None:
+        """Gibt den ersten bestätigten Zeitpunkt eines weiter vorgemerkten Topics zurück."""
+        ...
+
 
 class ParserServiceProtocol(Protocol):
     """Protocol für Parser Service Interface."""

@@ -114,6 +114,12 @@ async def test_mqtt_verification_requires_broker_acknowledgements(
         if expected_error is None:
             await asyncio.wait_for(verification, 5)
             assert service.subscriptions_ready
+            confirmed_at = service.topic_confirmed_at(_TOPICS[0])
+            assert confirmed_at is not None
+            assert service.is_topic_active(_TOPICS[0])
+            service._on_disconnect(service.client, None, Mock(), 128)
+            assert not service.is_topic_active(_TOPICS[0])
+            assert service.topic_confirmed_at(_TOPICS[0]) == confirmed_at
         else:
             with pytest.raises(expected_error):
                 await asyncio.wait_for(verification, 5)
@@ -128,6 +134,52 @@ async def test_mqtt_verification_requires_broker_acknowledgements(
         finally:
             broker_socket.close()
             client_socket.close()
+
+
+def test_topic_confirmation_survives_reconnect_but_not_unsubscribe(hass, mocker):
+    service = MQTTService(hass, Mock(), "confirmation")
+    topic = _TOPICS[0]
+    client = Mock()
+    service.client = client
+    service._connected = True
+    service._active_subscriptions.add(topic)
+    service._callbacks[topic] = AsyncMock()
+    mocker.patch.object(service, "_network_loop_running", return_value=True)
+    monotonic = mocker.patch("custom_components.sensorbridge_partheland.mqtt_service.time.monotonic")
+    monotonic.return_value = 100.0
+
+    service._topic_confirmed_at[topic] = monotonic()
+    assert service.is_topic_active(topic)
+    assert service.topic_confirmed_at(topic) == 100.0
+
+    service._on_disconnect(client, None, Mock(), 128)
+    assert not service.is_topic_active(topic)
+    assert service.topic_confirmed_at(topic) == 100.0
+
+    monotonic.return_value = 130.0
+    service._connected = True
+    service._active_subscriptions.add(topic)
+    assert service.is_topic_active(topic)
+    assert service.topic_confirmed_at(topic) == 100.0
+
+    service._remove_message_topic(topic)
+    assert service.topic_confirmed_at(topic) is None
+
+
+async def test_routine_transport_failures_are_debug_only(hass, caplog):
+    service = MQTTService(hass, Mock(), "transport-logs")
+    service.client = Mock()
+    service._broker_url = "wss://mqtt.example.test/mqtt"
+    caplog.set_level("DEBUG", logger="custom_components.sensorbridge_partheland.mqtt_service")
+
+    service._on_connect(service.client, None, Mock(), 5)
+    service._connected = True
+    service._on_disconnect(service.client, None, Mock(), 128)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("abgelehnt" in message for message in messages)
+    assert any("unterbrochen" in message for message in messages)
+    assert not [r for r in caplog.records if r.name == mqtt_service.__name__ and r.levelname != "DEBUG"]
 
 
 @pytest.mark.parametrize(

@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+
+from .const import DOMAIN
 
 if TYPE_CHECKING:
     from .config_service import ConfigService
@@ -16,6 +19,26 @@ if TYPE_CHECKING:
 def entry_settings(entry: ConfigEntry) -> dict[str, Any]:
     """Liest die Auswahl aus den Optionen oder aus einem älteren Eintrag."""
     return {**entry.data, **entry.options}
+
+
+@dataclass(slots=True)
+class AvailabilityLogState:
+    """Merkt sich gemeldete Ausfälle auch bei einem erneuten Einrichtungsversuch."""
+
+    broker_unavailable: bool = False
+    mqtt_sources: dict[str, str] = field(default_factory=dict)
+    unavailable_services: set[str] = field(default_factory=set)
+
+
+def availability_log_state(hass: HomeAssistant, entry_id: str) -> AvailabilityLogState:
+    entries: dict[str, AvailabilityLogState] = hass.data.setdefault(DOMAIN, {}).setdefault(
+        "availability_logs", {}
+    )
+    return entries.setdefault(entry_id, AvailabilityLogState())
+
+
+def clear_availability_log_state(hass: HomeAssistant, entry_id: str) -> None:
+    hass.data.get(DOMAIN, {}).get("availability_logs", {}).pop(entry_id, None)
 
 
 @dataclass(slots=True)

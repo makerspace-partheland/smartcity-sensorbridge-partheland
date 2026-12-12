@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import json
+import logging
+
 import pytest
 
 from homeassistant.components.sensor import SensorDeviceClass
 
+from custom_components.sensorbridge_partheland.api_client import DeviceCatalogClient, DeviceCatalogError
 from custom_components.sensorbridge_partheland.config_service import ConfigService
+from custom_components.sensorbridge_partheland.translation_helper import TranslationHelper
 
 
 async def test_local_config_no_longer_contains_device_catalog(hass):
@@ -201,6 +206,43 @@ async def test_sensor_names_follow_the_home_assistant_system_language(hass):
     assert english_names["soil_conductivity"] == "Soil Conductivity"
 
 
+async def test_device_categories_follow_the_home_assistant_system_language(hass):
+    service = ConfigService(hass)
+    hass.config.language = "de"
+    german = await service.get_device_categories()
+    hass.config.language = "en"
+    english = await service.get_device_categories()
+
+    assert german["waterlevel"] == "Wassersensor"
+    assert german["moisture"] == "Boden- und Blattsensor"
+    assert english["waterlevel"] == "Water Sensor"
+    assert english["moisture"] == "Soil and Leaf Sensor"
+
+
+@pytest.mark.parametrize(
+    ("read", "expected", "level"),
+    [
+        (ConfigService.get_sensor_names, {}, logging.WARNING),
+        (ConfigService.get_device_categories, {}, logging.WARNING),
+        (ConfigService.get_ui_text, {}, logging.WARNING),
+        (ConfigService.get_error_messages, {}, logging.WARNING),
+        (ConfigService.debug_translations, {"error": "Sprachdaten fehlen"}, None),
+    ],
+)
+async def test_config_service_handles_translation_load_failure(hass, mocker, caplog, read, expected, level):
+    load = mocker.patch.object(TranslationHelper, read.__name__, side_effect=OSError("Sprachdaten fehlen"))
+
+    assert await read(ConfigService(hass)) == expected
+
+    load.assert_awaited_once_with()
+    levels = [
+        record.levelno
+        for record in caplog.records
+        if record.name == ConfigService.__module__ and "Sprachdaten fehlen" in record.getMessage()
+    ]
+    assert levels == ([] if level is None else [level])
+
+
 async def test_all_configured_measurements_have_german_and_english_names(hass):
     service = ConfigService(hass)
     config = await service.load_config()
@@ -313,3 +355,189 @@ async def test_cached_water_level_station_keeps_only_measurements_during_catalog
     assert cached["sensors"] == [canonical, "water_temperature"]
     assert cached["sensor_metadata"] == {canonical: {"unit": "MMT"}}
     assert await service.is_catalog_sensor_excluded(cached, "water_name")
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        (None, "Konfigurationsdatei nicht gefunden"),
+        (b'{"mqtt_config":', "JSON-Fehler"),
+        (b"[]", "muss ein JSON-Objekt enthalten"),
+        (b"\xff", "Fehler beim Laden der Konfiguration"),
+        (b'{"mqtt_config": {}}', "Fehlende Konfigurationsschlüssel"),
+    ],
+)
+async def test_invalid_config_file_cannot_be_used(hass, tmp_path, contents, message, caplog):
+    service = ConfigService(hass)
+    service._config_path = tmp_path / "config.json"
+    if contents is not None:
+        service._config_path.write_bytes(contents)
+
+    assert await service.load_config() == {}
+    assert not await service.validate_config()
+    assert any(message in record.getMessage() for record in caplog.records)
+
+
+@pytest.fixture
+def configured_service(hass, tmp_path):
+    def create(**sections):
+        config = {
+            "mqtt_config": {"broker_url": "wss://example.invalid", "topics": []},
+            "median_entities": [],
+            "sensor_categories": {},
+            "field_mapping": {},
+            "field_aliases": {},
+            **sections,
+        }
+        service = ConfigService(hass)
+        service._config_path = tmp_path / "config.json"
+        service._config_path.write_text(json.dumps(config), encoding="utf-8")
+        return service
+
+    return create
+
+
+@pytest.mark.parametrize(
+    "sections",
+    [
+        {"mqtt_config": {"topics": []}},
+        {"mqtt_config": {"broker_url": "wss://example.invalid"}},
+        {"mqtt_config": None},
+        {"median_entities": {}},
+    ],
+)
+async def test_validation_rejects_malformed_required_sections(configured_service, sections):
+    service = configured_service(**sections)
+    assert not await service.validate_config()
+
+
+async def test_malformed_config_sections_supply_no_settings(configured_service):
+    service = configured_service(
+        mqtt_config=None, parsing=[], sensor_categories="senseBox",
+        availability=[], field_mapping=[], field_aliases=[],
+    )
+    assert await service.get_mqtt_config() == {}
+    assert await service.get_parsing_config() == {}
+    assert await service.get_sensor_categories() == {}
+    assert await service.get_availability_config() == {}
+    assert await service.get_field_mapping() == {}
+    assert await service.get_field_aliases() == {}
+
+
+async def test_invalid_icon_mapping_and_median_entries(configured_service):
+    median = {"id": "median_Brandis", "location": "Brandis", "name": "Median Brandis"}
+    service = configured_service(field_mapping={"icons": []}, median_entities=[None, median])
+    assert await service.get_icons() == {}
+    assert await service.get_median_entities() == [{**median, "type": "median"}]
+    assert await service.get_median_by_id("nicht_vorhanden") is None
+
+
+@pytest.mark.parametrize(
+    ("default_settings", "seconds"),
+    [
+        ({"default_stale_seconds": 900}, 900),
+        ({"default": "15", "default_stale_seconds": 120}, 900),
+        ({"default": " 1H 30m 5s "}, 5405),
+        ({"default": "5s"}, 60),
+        ({"default": " "}, None),
+        ({"default": "ungültig"}, None),
+        ({"default_stale_seconds": 0}, None),
+    ],
+)
+async def test_default_inactivity_timeout(configured_service, default_settings, seconds):
+    service = configured_service(availability=default_settings)
+    assert await service.get_availability_config() == {
+        "default_stale_seconds": seconds, "per_type": {}, "per_device": {},
+    }
+
+
+async def test_type_and_station_inactivity_timeouts_are_normalized_independently(configured_service):
+    service = configured_service(availability={
+        "default": "30m",
+        "per_type": {"sensebox": "15m", "median": 20, "invalid": []},
+        "per_device": {"LDDS75_Naunhof_1": "1h30m", "short": "1s", "invalid": -1},
+    })
+    assert await service.get_availability_config() == {
+        "default_stale_seconds": 1800,
+        "per_type": {"sensebox": 900, "median": 60},
+        "per_device": {"LDDS75_Naunhof_1": 5400, "short": 60},
+    }
+
+
+async def test_catalog_gap_preserves_only_existing_selection(hass, mocker):
+    service = ConfigService(hass)
+    stored = {
+        "id": "parthe", "name": "Parthe 1", "type": "WaterLevel",
+        "sensors": ["water_level"], "sensor_metadata": {"water_level": {"unit": "MMT"}},
+        "topic_pattern": "sensoren/parthe",
+    }
+    service.register_entry_data({"device_metadata": {"parthe": stored}})
+    live = {
+        "id": "naunhof", "name": "Naunhof Nr 1", "type": "senseBox",
+        "sensors": ["temperature"], "last_seen": "2099-01-01T00:00:00Z",
+    }
+    mocker.patch.object(DeviceCatalogClient, "async_get_devices", return_value=[live])
+
+    assert await service.get_devices_by_type("WaterLevel") == []
+    assert "WaterLevel" not in await service.get_selection_candidates()
+    candidates = await service.get_selection_candidates(["parthe"])
+    assert candidates["WaterLevel"] == [stored]
+    assert await service.get_device_by_id("parthe") == stored
+    snapshot = await service.snapshot_devices(["parthe", "unbekannt"])
+    assert snapshot["parthe"] == stored
+    assert snapshot["unbekannt"] == {
+        "id": "unbekannt", "name": "unbekannt", "type": "Unknown", "sensors": [], "sensor_metadata": {},
+    }
+
+
+async def test_catalog_outage_preserves_saved_station_until_catalog_recovers(hass, mocker):
+    service = ConfigService(hass)
+    stored = {
+        "id": "station", "type": "senseBox", "name": "Alter Standortname",
+        "sensors": ["humidity", "temperature"],
+        "sensor_metadata": {"temperature": {"unit": "alt"}, "humidity": {"unit": "%"}},
+    }
+    service.register_entry_data({"device_metadata": {"station": stored}})
+    service.register_entry_data({"device_metadata": []})
+    live = {
+        "id": "station", "type": "senseBox", "name": "Neuer Standortname",
+        "sensors": ["temperature", "", "pressure"],
+        "sensor_metadata": {"temperature": {"unit": "CEL"}},
+    }
+    fetch = mocker.patch.object(DeviceCatalogClient, "async_get_devices", side_effect=[
+        DeviceCatalogError("Katalog nicht erreichbar"), [live],
+    ])
+
+    assert await service.get_device_by_id("station") == stored
+    assert await service.snapshot_devices(["station"]) == {"station": stored}
+    fetch.assert_awaited_once()
+    await service.async_get_catalog(force_refresh=True)
+    recovered = await service.get_device_by_id("station")
+    assert recovered["name"] == "Neuer Standortname"
+    assert recovered["sensors"] == ["temperature", "pressure", "humidity"]
+    assert recovered["sensor_metadata"] == {"temperature": {"unit": "CEL"}, "humidity": {"unit": "%"}}
+
+
+@pytest.mark.parametrize("lookup", ["median_Brandis", "Brandis"])
+async def test_local_median_remains_resolvable_when_station_is_missing(configured_service, mocker, lookup):
+    service = configured_service(
+        median_entities=[{"id": "median_Brandis", "location": "Brandis", "name": "Median Brandis"}]
+    )
+    mocker.patch.object(DeviceCatalogClient, "async_get_devices", return_value=[])
+    assert await service.get_device_by_id(lookup) == {
+        "id": lookup, "name": "Median Brandis", "type": "median",
+    }
+
+
+async def test_snapshot_keeps_last_entry_when_station_lookup_returns_no_data(hass, mocker):
+    service = ConfigService(hass)
+    stored = {
+        "id": "parthe", "name": "Parthe 1", "type": "WaterLevel",
+        "topic_pattern": "sensoren/parthe", "sensors": ["water_level"],
+        "sensor_metadata": {"water_level": {"unit": "MMT"}},
+    }
+    service.register_entry_data({"device_metadata": {"parthe": stored}})
+    mocker.patch.object(service, "get_device_by_id", return_value=None)
+
+    snapshot = await service.snapshot_devices(["parthe"])
+    assert snapshot == {"parthe": stored}

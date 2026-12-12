@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from io import StringIO
 from pathlib import Path
 from threading import get_ident
@@ -33,6 +34,9 @@ async def test_debug_translations_uses_the_loaded_entry(hass, mocker, caplog, tr
         config_entry=entry,
         translation_key="temperature",
     )
+    untranslated = er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, "station_unknown", config_entry=entry, translation_key="missing_key"
+    )
     debug = mocker.spy(config_service, "debug_translations")
     hass.config.language = "de"
     caplog.set_level("INFO", logger=f"custom_components.{DOMAIN}")
@@ -41,7 +45,62 @@ async def test_debug_translations_uses_the_loaded_entry(hass, mocker, caplog, tr
 
     debug.assert_awaited_once_with()
     assert debug.spy_return["sensor_names"]["temperature"] == "Temperatur"
+    assert debug.spy_return["state_translations"]["online"] == "Online"
+    assert debug.spy_return["config_service_sensor_names"]["temperature"] == "Temperatur"
     assert any("Temperatur (temperature)" in line for line in caplog.messages)
+    assert any(
+        record.levelname == "WARNING"
+        and untranslated.entity_id in record.getMessage()
+        and "missing_key" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    ("action", "section"),
+    [
+        ("debug_translations", "entity"),
+        ("debug_translations", "config"),
+        ("debug_translations", "common"),
+        ("test_translations", "entity"),
+        ("debug_translation_file", "entity"),
+    ],
+)
+async def test_lookup_failure_reaches_translation_action_caller(
+    hass, mocker, caplog, translation_services, action, section
+):
+    entry = MockConfigEntry(domain=DOMAIN, state=ConfigEntryState.LOADED)
+    entry.add_to_hass(hass)
+    entry.runtime_data = SimpleNamespace(config_service=ConfigService(hass))
+    er.async_get(hass).async_get_or_create(
+        "sensor", DOMAIN, "station_temperature", config_entry=entry, translation_key="temperature"
+    )
+    target = (
+        "custom_components.sensorbridge_partheland.translation_helper"
+        if action == "debug_translations"
+        else "custom_components.sensorbridge_partheland"
+    )
+    async def load_translations(hass, language, category, integrations):
+        if category == section:
+            raise OSError("Sprachdaten fehlen")
+        return {f"component.{DOMAIN}.entity.sensor.temperature.name": "Temperatur"}
+
+    mocker.patch(f"{target}.async_get_translations", side_effect=load_translations)
+    logger = f"custom_components.{DOMAIN}"
+    caplog.set_level(logging.INFO, logger=logger)
+    caplog.clear()
+
+    with pytest.raises(HomeAssistantError) as error:
+        await hass.services.async_call(DOMAIN, action, blocking=True)
+
+    assert error.value.translation_domain == DOMAIN
+    assert error.value.translation_key == "translation_lookup_failed"
+    assert error.value.translation_placeholders == {"reason": "Sprachdaten fehlen"}
+    assert not [
+        record.getMessage() for record in caplog.records
+        if record.name.startswith(logger)
+        and (record.levelno >= logging.WARNING or "Sprachdaten fehlen" in record.getMessage())
+    ]
 
 
 @pytest.mark.parametrize(

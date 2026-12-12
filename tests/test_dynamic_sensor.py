@@ -37,6 +37,7 @@ def _station(device_id, *fields):
         "id": device_id,
         "name": device_id,
         "type": "senseBox",
+        "topic_pattern": f"senseBox:home/{device_id}",
         "sensors": list(fields),
         "sensor_metadata": {},
     }
@@ -68,6 +69,10 @@ async def sensor_entry(hass, mocker):
     )
     mqtt = AsyncMock(spec=MQTTServiceProtocol)
     mqtt.is_connected = True
+    mqtt.is_topic_active.side_effect = lambda topic: topic in {
+        "senseBox:home/station", "senseBox:home/removed"
+    }
+    mqtt.topic_confirmed_at.return_value = hass.loop.time()
     coordinator = SensorBridgeCoordinator(
         hass,
         entry,
@@ -77,6 +82,7 @@ async def sensor_entry(hass, mocker):
         EntityFactory(hass, service),
         ErrorHandler(hass),
     )
+    await coordinator._setup_mqtt_topics()
     runtime = SensorBridgeRuntimeData(
         config_service=service, coordinator=coordinator, supplemental_coordinators={}
     )
@@ -192,6 +198,77 @@ async def test_unload_cancels_pending_catalog_request(hass, sensor_entry):
     sensor_entry.api.assert_not_awaited()
 
 
+async def test_empty_station_selection_skips_catalog_refresh(hass, sensor_entry, mocker):
+    entry = sensor_entry.entry
+    hass.config_entries.async_update_entry(entry, options={CONF_SELECTED_DEVICES: []})
+    snapshot = mocker.spy(entry.runtime_data.config_service, "snapshot_devices")
+    sensor_entry.api.reset_mock()
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    snapshot.assert_not_awaited()
+    sensor_entry.api.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stage", ["first-snapshot", "catalog", "second-snapshot", "entity-creation"])
+async def test_replaced_runtime_discards_pending_discovery(hass, sensor_entry, mocker, stage):
+    entry = sensor_entry.entry
+    runtime = entry.runtime_data
+    registry = er.async_get(hass)
+    original_data = dict(entry.data)
+    sensor_entry.api.return_value = [_station("station", "temperature", "humidity")]
+    if stage == "catalog":
+        owner, method = DeviceCatalogClient, "async_get_devices"
+    elif stage == "entity-creation":
+        owner, method = sensor, "create_device_entities"
+    else:
+        owner, method = runtime.config_service, "snapshot_devices"
+
+    original = getattr(owner, method)
+    calls = 0
+
+    async def replace_after_read(*args, **kwargs):
+        nonlocal calls
+        result = await original(*args, **kwargs)
+        calls += 1
+        if calls == (2 if stage == "second-snapshot" else 1):
+            entry.runtime_data = None
+        return result
+
+    mocker.patch.object(owner, method, side_effect=replace_after_read)
+    try:
+        sensor_entry.refresh()
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert entry.runtime_data is None
+        assert registry.async_get_entity_id("sensor", DOMAIN, "station_humidity") is None
+        assert entry.data == original_data
+    finally:
+        entry.runtime_data = runtime
+
+
+async def test_catalog_refresh_respects_deselection_while_reading_metadata(hass, sensor_entry, mocker):
+    entry = sensor_entry.entry
+    service = entry.runtime_data.config_service
+    sensor_entry.api.return_value = [
+        _station("station", "temperature", "humidity"),
+        _station("removed", "temperature", "humidity"),
+    ]
+    snapshot = service.snapshot_devices
+
+    async def deselect_after_discovery(devices):
+        metadata = await snapshot(devices)
+        if "humidity" in metadata["removed"]["sensors"]:
+            hass.config_entries.async_update_entry(entry, options={CONF_SELECTED_DEVICES: ["station"]})
+        return metadata
+
+    mocker.patch.object(service, "snapshot_devices", side_effect=deselect_after_discovery)
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    registry = er.async_get(hass)
+    assert registry.async_get_entity_id("sensor", DOMAIN, "station_humidity") is not None
+    assert registry.async_get_entity_id("sensor", DOMAIN, "removed_humidity") is None
+    assert set(entry.data[CONF_DEVICE_METADATA]) == {"station"}
+
+
 async def test_setup_removes_previously_registered_technical_water_level_fields(
     hass,
 ):
@@ -233,3 +310,17 @@ async def test_setup_removes_previously_registered_technical_water_level_fields(
     assert registry.async_get(latitude.entity_id) is None
     assert registry.async_get(longitude.entity_id) is None
     assert registry.async_get(legacy_battery.entity_id) is None
+
+
+async def test_cleanup_keeps_registered_sensor_when_station_is_missing_from_catalog(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SELECTED_DEVICES: ["parthe"]})
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    level = registry.async_get_or_create("sensor", DOMAIN, "parthe_water_level", config_entry=entry)
+    service = AsyncMock()
+    service.get_device_by_id.return_value = None
+
+    await sensor._async_remove_excluded_sensor_entities(hass, entry, ("parthe",), service)
+
+    assert registry.async_get(level.entity_id) is level
+    service.is_catalog_sensor_excluded.assert_not_awaited()

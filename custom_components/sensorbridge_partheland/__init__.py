@@ -49,7 +49,12 @@ from .entity_factory import EntityFactory
 from .error_handler import ErrorHandler
 from .mqtt_service import MQTTService
 from .parser_service import ParserService
-from .runtime import SensorBridgeConfigEntry, SensorBridgeRuntimeData, entry_settings
+from .runtime import (
+    SensorBridgeConfigEntry,
+    SensorBridgeRuntimeData,
+    clear_availability_log_state,
+    entry_settings,
+)
 from .translation_helper import sensor_names_from_translations
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -460,31 +465,19 @@ async def _async_unload_runtime(
     hass: HomeAssistant,
     entry: SensorBridgeConfigEntry,
     runtime: SensorBridgeRuntimeData,
-    *,
-    allow_incomplete_shutdown: bool = False,
 ) -> bool:
     """Entlade Plattformen und Runtime mit wiederholbarem Fehler-Retry."""
     if not await _async_unload_runtime_platforms(hass, entry, runtime):
         return False
 
-    shutdown_ok = await _async_shutdown_runtime_with_retries(runtime)
-    if not shutdown_ok:
+    if not await _async_shutdown_runtime_with_retries(runtime):
         _LOGGER.error(
             "Runtime-Cleanup blieb nach %d Versuchen unvollständig",
             _SHUTDOWN_ATTEMPTS,
         )
-        if not allow_incomplete_shutdown:
-            return False
-        pending_runtimes = hass.data.setdefault(DOMAIN, {}).setdefault(
-            _PENDING_RUNTIME_SHUTDOWNS, {}
-        )
-        pending_runtimes[entry.entry_id] = runtime
-        _async_schedule_pending_runtime_cleanup(
-            hass, entry, runtime
-        )
-    else:
-        _async_remove_pending_runtime(hass, entry.entry_id, runtime)
+        return False
 
+    _async_remove_pending_runtime(hass, entry.entry_id, runtime)
     entry.runtime_data = None
     return True
 
@@ -678,14 +671,10 @@ async def async_unload_entry(
     runtime = entry.runtime_data
     if runtime is None:
         return True
-    if not await _async_unload_runtime(
-        hass,
-        entry,
-        runtime,
-        allow_incomplete_shutdown=True,
-    ):
+    if not await _async_unload_runtime(hass, entry, runtime):
         return False
 
+    clear_availability_log_state(hass, entry.entry_id)
     _LOGGER.info("SensorBridge integration unloaded successfully")
     return True
 
@@ -693,7 +682,8 @@ async def async_unload_entry(
 async def async_remove_entry(
     hass: HomeAssistant, entry: SensorBridgeConfigEntry
 ) -> None:
-    """Entfernt den letzten MQTT-Stand eines gelöschten Config Entry."""
+    """Entfernt die Empfangs- und Protokolldaten eines gelöschten Eintrags."""
+    clear_availability_log_state(hass, entry.entry_id)
     store = Store[dict[str, Any]](
         hass,
         1,

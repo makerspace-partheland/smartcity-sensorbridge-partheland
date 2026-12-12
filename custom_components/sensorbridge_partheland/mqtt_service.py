@@ -12,6 +12,7 @@ import json
 import logging
 import ssl
 import threading
+import time
 import uuid
 from typing import Any, Dict, Optional
 
@@ -86,6 +87,7 @@ class MQTTService(MQTTServiceProtocol):
             str, Callable[[str, Any], Awaitable[None]]
         ] = {}
         self._active_subscriptions: set[str] = set()
+        self._topic_confirmed_at: Dict[str, float] = {}
         self._subscription_waiters: Dict[int, asyncio.Future[bool]] = {}
         self._subscription_results: Dict[int, bool] = {}
         self._subscription_expected_mids: set[int] = set()
@@ -339,21 +341,13 @@ class MQTTService(MQTTServiceProtocol):
                         await self.hass.async_add_executor_job(self.client.disconnect)
                     return False
                 if connect_result != mqtt.MQTT_ERR_SUCCESS:
-                    _LOGGER.error(
+                    _LOGGER.debug(
                         "MQTT-Verbindungsaufbau fehlgeschlagen: %s",
                         connect_result,
                     )
                     return False
-            except Exception as connect_error:
-                _LOGGER.error("Fehler bei MQTT-Verbindungsaufbau: %s", connect_error)
-                if "Connection refused" in str(connect_error):
-                    _LOGGER.error("Verbindung verweigert - Broker möglicherweise nicht erreichbar")
-                elif "timeout" in str(connect_error).lower():
-                    _LOGGER.error("Verbindungs-Timeout - Netzwerkproblem oder falscher Port")
-                elif "ssl" in str(connect_error).lower():
-                    _LOGGER.error("SSL/TLS-Fehler - Zertifikatsproblem")
-                elif "websocket" in str(connect_error).lower():
-                    _LOGGER.error("WebSocket-Fehler - Prüfe URL und Pfad")
+            except OSError as connect_error:
+                _LOGGER.debug("MQTT-Verbindungsaufbau fehlgeschlagen: %s", connect_error)
                 return False
 
             # Loop starten
@@ -542,8 +536,6 @@ class MQTTService(MQTTServiceProtocol):
             if client is self.client and generation == self._connection_generation:
                 with self._subscription_ack_lock:
                     self._subscription_quarantined_mids.add(mid)
-                self._force_client_recreation = True
-                self._connected = False
             raise MQTTSubscriptionError(
                 f"MQTT-Topic {topic} wurde vom Broker nicht bestätigt"
             ) from err
@@ -563,6 +555,7 @@ class MQTTService(MQTTServiceProtocol):
                 f"MQTT-Topic {topic} wurde vom Broker abgelehnt"
             )
         self._active_subscriptions.add(topic)
+        self._topic_confirmed_at.setdefault(topic, time.monotonic())
         _LOGGER.debug("Topic erfolgreich abonniert: %s (MID: %d)", topic, mid)
 
     def _subscribe_and_track_ack(
@@ -656,6 +649,16 @@ class MQTTService(MQTTServiceProtocol):
             self._active_subscriptions
         )
 
+    def is_topic_active(self, topic: str) -> bool:
+        """Gibt zurück, ob ein einzelnes Topic derzeit bestätigt ist."""
+        return self.is_connected and topic in self._active_subscriptions
+
+    def topic_confirmed_at(self, topic: str) -> float | None:
+        """Gibt den ersten bestätigten Zeitpunkt eines weiter vorgemerkten Topics zurück."""
+        if topic not in self._callbacks:
+            return None
+        return self._topic_confirmed_at.get(topic)
+
     @staticmethod
     def _reason_code_value(reason_code: Any) -> Any:
         """Gibt einen stabil vergleichbaren Paho-Reason-Code zurück."""
@@ -683,7 +686,7 @@ class MQTTService(MQTTServiceProtocol):
             self._connected = True
             self._active_subscriptions.clear()
             self._notify_connection_confirmation(client, True)
-            _LOGGER.info("MQTT-Verbindung erfolgreich hergestellt")
+            _LOGGER.debug("MQTT-Verbindung vom Broker bestätigt")
 
             # Thread-sicher: Event in Queue einreihen über Event Loop
             self.hass.loop.call_soon_threadsafe(
@@ -702,14 +705,18 @@ class MQTTService(MQTTServiceProtocol):
                 5: "Not authorized"
             }
             error_msg = error_messages.get(reason_code_value, f"Unknown error code: {reason_code_value}")
-            _LOGGER.error("MQTT-Verbindung fehlgeschlagen: %s (Code: %s)", error_msg, reason_code_value)
+            _LOGGER.debug(
+                "MQTT-Verbindung vom Broker abgelehnt: %s (Code: %s)",
+                error_msg,
+                reason_code_value,
+            )
 
             # Bei WebSocket-Verbindung zusätzliche Debug-Info
             if self._broker_url and self._broker_url.startswith("wss://"):
-                _LOGGER.error("WebSocket-Verbindung fehlgeschlagen. Prüfe URL: %s, Pfad: %s",
+                _LOGGER.debug("WebSocket-Verbindung abgelehnt. URL: %s, Pfad: %s",
                             self._broker_url, self._ws_path)
                 if reason_code_value in (2, 133):  # Identifier rejected
-                    _LOGGER.error("Client-ID möglicherweise bereits in Verwendung - generiere neue ID")
+                    _LOGGER.debug("Client-ID wurde vom Broker abgelehnt")
                     # Neue Client-ID generieren für nächsten Versuch
                     self._client_id = f"{CLIENT_ID_PREFIX}{uuid.uuid4().hex[:8]}"
 
@@ -735,7 +742,7 @@ class MQTTService(MQTTServiceProtocol):
         )
         # Freundlichere Fehlermeldung für gängige Gründe
         if reason_code == 0:
-            _LOGGER.info("MQTT-Verbindung ordnungsgemäß getrennt")
+            _LOGGER.debug("MQTT-Verbindung ordnungsgemäß getrennt")
         else:
             # Neue API verwendet ReasonCode-Objekte statt Integer-Codes
             reason_code_value = self._reason_code_value(reason_code)
@@ -746,7 +753,7 @@ class MQTTService(MQTTServiceProtocol):
                 getattr(mqtt, "MQTT_ERR_INVAL", 3): "Ungültiger Zustand",
             }
             msg = reason_map.get(reason_code_value, f"RC: {reason_code_value}")
-            _LOGGER.warning("MQTT-Verbindung unerwartet getrennt (%s)", msg)
+            _LOGGER.debug("MQTT-Verbindung unterbrochen (%s)", msg)
 
         # Thread-sicher: Event in Queue einreihen über Event Loop
         if not self._stopping:
@@ -859,11 +866,12 @@ class MQTTService(MQTTServiceProtocol):
                 try:
                     if topic not in self._active_subscriptions:
                         await self._subscribe_topic(topic)
-                except Exception as e:
+                except (MQTTConnectionError, MQTTSubscriptionError) as err:
                     success = False
-                    _LOGGER.error(
-                        "Fehler bei Re-Subscription für %s: %s", topic, e
-                    )
+                    _LOGGER.debug("MQTT-Abonnement für %s fehlgeschlagen: %s", topic, err)
+                except Exception:
+                    success = False
+                    _LOGGER.exception("Unerwarteter Fehler beim Abonnieren von %s", topic)
             return success and self.subscriptions_ready
 
     async def _execute_callback_safe(
@@ -882,6 +890,7 @@ class MQTTService(MQTTServiceProtocol):
         """Entfernt Callback und wartende Nachricht eines Topics."""
         with self._message_lock:
             self._callbacks.pop(topic, None)
+            self._topic_confirmed_at.pop(topic, None)
             self._pending_messages.pop(topic, None)
             if topic in self._queued_message_topics:
                 self._queued_message_topics.discard(topic)
@@ -986,13 +995,14 @@ class MQTTService(MQTTServiceProtocol):
                     if event_type == "connect":
                         if self.hass is not None and hasattr(self.hass, 'bus') and self.hass.bus is not None:
                             try:
-                                if await self.restore_subscriptions():
+                                subscriptions_ready = await self.restore_subscriptions()
+                                if subscriptions_ready or self._active_subscriptions:
                                     self.hass.bus.async_fire(
                                         EVENT_MQTT_CONNECTED,
                                         {"entry_id": self.entry_id},
                                     )
-                                else:
-                                    _LOGGER.warning(
+                                if not subscriptions_ready:
+                                    _LOGGER.debug(
                                         "MQTT verbunden, aber Topics nicht "
                                         "vollständig abonniert"
                                     )

@@ -9,6 +9,10 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.sensorbridge_partheland import (
+    async_migrate_entry,
+    async_remove_config_entry_device,
+)
 from custom_components.sensorbridge_partheland.api_client import (
     DeviceCatalogClient,
     DeviceCatalogError,
@@ -21,6 +25,7 @@ from custom_components.sensorbridge_partheland.const import (
     CONF_INCLUDE_GEOBOX_BRANDIS,
     CONF_SELECTED_DEVICES,
     CONF_SELECTED_MEDIAN_ENTITIES,
+    CONFIG_ENTRY_VERSION,
     DOMAIN,
     DWD_POLLEN_SOURCE,
     DWD_PRECIPITATION_STATIONS,
@@ -209,6 +214,21 @@ async def test_migration_then_reload_preserves_selection_and_registry(
             await hass.config_entries.async_unload(entry_id)
 
 
+@pytest.mark.parametrize("version_offset", [0, 1], ids=["current", "newer"])
+async def test_migration_leaves_current_and_newer_entries_intact(hass, version_offset):
+    version = CONFIG_ENTRY_VERSION + version_offset
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=version, data={"source": "cache"},
+        options=deepcopy(_OVERRIDING_SELECTION),
+    )
+    entry.add_to_hass(hass)
+
+    assert await async_migrate_entry(hass, entry) is (version_offset == 0)
+    assert entry.version == version
+    assert entry.data == {"source": "cache"}
+    assert entry.options == _OVERRIDING_SELECTION
+
+
 async def test_legacy_sensor_is_only_assigned_to_its_matching_station(
     hass, offline_sources
 ):
@@ -228,10 +248,74 @@ async def test_legacy_sensor_is_only_assigned_to_its_matching_station(
     registry.async_get_or_create(
         "device_tracker", DOMAIN, "station_nord_location", config_entry=entry
     )
+    registry.async_get_or_create(
+        "sensor", DOMAIN, "station_nord___device_meta", config_entry=entry
+    )
+    registry.async_get_or_create(
+        "sensor", DOMAIN, "station_pressure", config_entry=entry
+    )
 
     metadata = await _async_legacy_device_metadata(hass, entry, ids)
-    assert metadata["station"]["sensors"] == ["temperature"]
+    assert metadata["station"]["sensors"] == ["temperature", "pressure"]
     assert metadata["station_nord"]["sensors"] == ["temperature", "humidity"]
+
+
+async def test_foreign_identifier_cannot_remove_a_selected_median(hass):
+    entry = MockConfigEntry(domain=DOMAIN, options={CONF_SELECTED_MEDIAN_ENTITIES: ["median_Brandis"]})
+    entry.add_to_hass(hass)
+    registry = dr.async_get(hass)
+    foreign = registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("other_integration", "median_Brandis")}
+    )
+    assert not await async_remove_config_entry_device(hass, entry, foreign)
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Brandis"]
+    assert registry.async_get(foreign.id) is not None
+
+
+async def test_removing_median_preserves_other_sources_after_reload(hass, mocker, offline_sources):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=CONFIG_ENTRY_VERSION,
+        data={CONF_DEVICE_METADATA: {"station": _cached_station("station")}},
+        options={
+            CONF_SELECTED_DEVICES: ["station"],
+            CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof", "median_Brandis"],
+        },
+    )
+    entry.add_to_hass(hass)
+    devices = dr.async_get(hass)
+    entities = er.async_get(hass)
+    try:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        diagnostic = entities.async_get_entity_id("sensor", DOMAIN, "median_Naunhof___device_meta")
+        assert diagnostic is not None
+        median = devices.async_get(entities.async_get(diagnostic).device_id)
+        assert median is not None
+        removed = er.async_entries_for_device(entities, median.id)
+        assert removed
+        preserved = {
+            key: entities.async_get_entity_id("sensor", DOMAIN, key)
+            for key in ("station_temperature", "median_Brandis___device_meta")
+        }
+        assert all(preserved.values())
+        forget = mocker.spy(entry.runtime_data.coordinator, "async_forget_mqtt_state")
+
+        assert await async_remove_config_entry_device(hass, entry, median)
+        forget.assert_awaited_once_with("median_Naunhof")
+        assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Brandis"]
+        assert entry.options[CONF_SELECTED_DEVICES] == ["station"]
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert devices.async_get(median.id) is None
+        assert entities.async_get_entity_id("sensor", DOMAIN, "median_Naunhof___device_meta") is None
+        assert all(entities.async_get(item.entity_id) is None for item in removed)
+        for key, entity_id in preserved.items():
+            assert entities.async_get_entity_id("sensor", DOMAIN, key) == entity_id
+            assert hass.states.get(entity_id) is not None
+    finally:
+        if entry.state is ConfigEntryState.LOADED:
+            await hass.config_entries.async_unload(entry.entry_id)
 
 
 async def test_deselection_removes_only_the_device_owned_by_this_entry(hass):
@@ -251,6 +335,17 @@ async def test_deselection_removes_only_the_device_owned_by_this_entry(hass):
     foreign = devices.async_get_or_create(
         config_entry_id=other.entry_id, identifiers={(DOMAIN, "foreign")}
     )
+    unrelated = devices.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("other_integration", "unrelated")}
+    )
+    shared = devices.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, "median_Brandis")}
+    )
+    devices.async_get_or_create(config_entry_id=other.entry_id, identifiers=shared.identifiers)
+    foreign_sensor = entities.async_get_or_create(
+        "sensor", "other_integration", "shared_temperature",
+        config_entry=other, device_id=shared.id,
+    )
     sensor = entities.async_get_or_create(
         "sensor",
         DOMAIN,
@@ -263,3 +358,6 @@ async def test_deselection_removes_only_the_device_owned_by_this_entry(hass):
     assert entities.async_get(sensor.entity_id) is None
     assert devices.async_get(removed.id) is None
     assert devices.async_get(foreign.id) is not None
+    assert devices.async_get(unrelated.id) is not None
+    assert devices.async_get(shared.id) is not None
+    assert entities.async_get(foreign_sensor.entity_id) is not None

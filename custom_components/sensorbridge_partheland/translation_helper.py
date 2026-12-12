@@ -36,6 +36,25 @@ def sensor_names_from_translations(translations: dict[str, str]) -> dict[str, st
     }
 
 
+def _legacy_sensor_names(translations: dict[str, Any]) -> dict[str, str]:
+    """Liest Sensornamen aus flachen oder verschachtelten Übersetzungen."""
+    sensor_names: Dict[str, str] = {}
+
+    entity_translations = translations.get("entity")
+    if isinstance(entity_translations, dict):
+        sensor_translations = entity_translations.get("sensor", {})
+        for sensor_key, sensor_data in sensor_translations.items():
+            if isinstance(sensor_data, dict) and "name" in sensor_data:
+                sensor_names[sensor_key] = sensor_data["name"]
+    else:
+        for key, value in translations.items():
+            if "entity.sensor." in key and key.endswith(".name"):
+                key_part = key.split("entity.sensor.", 1)[1]
+                sensor_key = key_part.rsplit(".name", 1)[0]
+                sensor_names[sensor_key] = value
+    return sensor_names
+
+
 class TranslationHelper:
     """HA 2025 Translation Helper für native Übersetzungsfunktionen."""
     
@@ -50,22 +69,7 @@ class TranslationHelper:
                 self.hass, self.hass.config.language, "entity", [DOMAIN]
             )
 
-            sensor_names: Dict[str, str] = {}
-
-            # HA kann verschachtelte oder flache Schlüssel liefern
-            entity_translations = translations.get("entity")
-            if isinstance(entity_translations, dict):
-                sensor_translations = entity_translations.get("sensor", {})
-                for sensor_key, sensor_data in sensor_translations.items():
-                    if isinstance(sensor_data, dict) and "name" in sensor_data:
-                        sensor_names[sensor_key] = sensor_data["name"]
-            else:
-                for key, value in translations.items():
-                    if "entity.sensor." in key and key.endswith(".name"):
-                        key_part = key.split("entity.sensor.", 1)[1]
-                        sensor_key = key_part.rsplit(".name", 1)[0]
-                        sensor_names[sensor_key] = value
-
+            sensor_names = _legacy_sensor_names(translations)
             _LOGGER.debug(
                 "Sensor-Namen aus HA 2025 Übersetzungen geladen: %s", sensor_names
             )
@@ -75,13 +79,17 @@ class TranslationHelper:
             _LOGGER.warning("Fehler beim Laden der Sensor-Namen-Übersetzungen: %s", e)
             return {}
     
-    async def _get_common_text(self, section: str) -> Dict[str, str]:
+    async def _get_common_text(
+        self, section: str, *, raise_on_error: bool = False
+    ) -> Dict[str, str]:
         """Read a group of shared strings from Home Assistant's translation cache."""
         try:
             translations = await async_get_translations(
                 self.hass, self.hass.config.language, "common", [DOMAIN]
             )
         except Exception as err:
+            if raise_on_error:
+                raise
             _LOGGER.warning("Die Übersetzungen konnten nicht geladen werden: %s", err)
             return {}
 
@@ -104,9 +112,9 @@ class TranslationHelper:
         """Gibt die übersetzten Fehlermeldungen zurück."""
         return await self._get_common_text("error")
 
-    async def get_state_text(self) -> Dict[str, str]:
+    async def get_state_text(self, *, raise_on_error: bool = False) -> Dict[str, str]:
         """Gibt die übersetzten Zustände zurück."""
-        return await self._get_common_text("state")
+        return await self._get_common_text("state", raise_on_error=raise_on_error)
 
     def format_field_name(self, field_name: str, sensor_names: Optional[Dict[str, str]] = None) -> str:
         """Gibt den übersetzten Namen des Sensors zurück."""
@@ -125,31 +133,18 @@ class TranslationHelper:
         return category
     
     async def debug_translations(self) -> Dict[str, Any]:
-        """Debug-Methode um alle verfügbaren Übersetzungen zu überprüfen."""
+        """Lädt die Übersetzungen für die Diagnose und gibt Ladefehler an die Aktion weiter."""
+        language = self.hass.config.language
         try:
-            debug_info = {}
-            
-            # Entity-Übersetzungen laden
-            entity_translations = await async_get_translations(
-                self.hass, self.hass.config.language, "entity", [DOMAIN]
-            )
-            debug_info["entity_translations"] = entity_translations
-            
-            # Config-Übersetzungen laden
-            config_translations = await async_get_translations(
-                self.hass, self.hass.config.language, "config", [DOMAIN]
-            )
-            debug_info["config_translations"] = config_translations
-            
-            # State-Übersetzungen laden
-            state_translations = await self.get_state_text()
-            debug_info["state_translations"] = state_translations
-            
-            debug_info["sensor_names"] = sensor_names_from_translations(entity_translations)
-
-            _LOGGER.info("Translation Debug Info: %s", debug_info)
-            return debug_info
-            
-        except Exception as e:
-            _LOGGER.error("Fehler beim Debug der Übersetzungen: %s", e)
-            return {"error": str(e)} 
+            entities = await async_get_translations(self.hass, language, "entity", [DOMAIN])
+            config = await async_get_translations(self.hass, language, "config", [DOMAIN])
+            states = await self.get_state_text(raise_on_error=True)
+            return {
+                "entity_translations": entities,
+                "config_translations": config,
+                "state_translations": states,
+                "sensor_names": sensor_names_from_translations(entities),
+                "config_service_sensor_names": _legacy_sensor_names(entities),
+            }
+        except Exception as err:
+            return {"error": str(err)}

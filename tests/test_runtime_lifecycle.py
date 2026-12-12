@@ -5,8 +5,9 @@ from contextlib import suppress
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant.common import MockConfigEntry
@@ -14,14 +15,15 @@ from pytest_homeassistant.common import MockConfigEntry
 from custom_components.sensorbridge_partheland import (
     _PENDING_RUNTIME_SHUTDOWNS,
     _PENDING_RUNTIME_TASKS,
-    _async_retry_pending_runtime_shutdown,
     _async_schedule_pending_runtime_cleanup,
     _async_start_supplemental_source,
     async_remove_config_entry_device,
     async_setup_entry,
     async_unload_entry,
 )
+from custom_components.sensorbridge_partheland.config_service import ConfigService
 from custom_components.sensorbridge_partheland.const import (
+    CONFIG_ENTRY_VERSION,
     CONF_SELECTED_DEVICES,
     CONF_INCLUDE_DWD_POLLEN,
     CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN,
@@ -57,7 +59,7 @@ def _runtime(
     return runtime
 
 
-def _prepare_setup(hass, mocker, runtimes):
+def _prepare_setup(hass, mocker, runtimes, *, cleanup_error=None):
     mocker.patch(
         "custom_components.sensorbridge_partheland._async_create_runtime",
         new_callable=AsyncMock,
@@ -72,6 +74,7 @@ def _prepare_setup(hass, mocker, runtimes):
         "custom_components.sensorbridge_partheland."
         "_async_cleanup_unselected_entities_and_devices",
         new_callable=AsyncMock,
+        side_effect=cleanup_error,
     )
     return forward_entry_setups
 
@@ -79,6 +82,47 @@ def _prepare_setup(hass, mocker, runtimes):
 async def test_home_assistant_loads_sensorbridge(hass):
     assert await async_setup_component(hass, DOMAIN, {})
     assert DOMAIN in hass.config.components
+
+
+async def test_invalid_local_configuration_stops_setup_before_platforms(hass, mocker):
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    mocker.patch.object(ConfigService, "validate_config", return_value=False)
+    forward = mocker.patch.object(hass.config_entries, "async_forward_entry_setups")
+
+    with pytest.raises(ConfigEntryError, match="Lokale Integrationskonfiguration ist ungültig"):
+        await async_setup_entry(hass, entry)
+
+    forward.assert_not_awaited()
+    assert getattr(entry, "runtime_data", None) is None
+
+
+async def test_supplemental_constructor_failure_allows_mqtt_setup(hass, mocker, caplog):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_INCLUDE_DWD_POLLEN: True})
+    entry.add_to_hass(hass)
+    runtime = _runtime()
+    forward = _prepare_setup(hass, mocker, [runtime])
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.coordinator.DwdPollenCoordinator",
+        side_effect=ValueError("Pollenquelle fehlt"),
+    )
+    assert await async_setup_entry(hass, entry)
+    forward.assert_awaited_once_with(entry, PLATFORMS)
+    assert "Pollenquelle fehlt" in caplog.text
+    assert not runtime.supplemental_coordinators
+    assert not runtime.pending_supplemental_shutdowns
+
+
+async def test_registry_cleanup_error_keeps_successfully_started_entry(hass, mocker, caplog):
+    runtime = _runtime()
+    forward = _prepare_setup(hass, mocker, [runtime], cleanup_error=RuntimeError("Registry gesperrt"))
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    assert await async_setup_entry(hass, entry)
+    forward.assert_awaited_once_with(entry, PLATFORMS)
+    assert entry.runtime_data is runtime
+    assert "Registry gesperrt" in caplog.text
+    runtime.coordinator.async_shutdown.assert_not_awaited()
 
 
 async def test_setup_sets_entry_runtime_data(hass, mocker):
@@ -196,15 +240,17 @@ async def test_each_supplemental_start_failure_is_isolated(
             supplemental.async_shutdown.assert_not_awaited()
 
 
-async def test_failed_supplemental_cleanup_is_not_entity_visible(hass):
+async def test_failed_supplemental_cleanup_is_not_entity_visible(hass, mocker):
     main_coordinator = AsyncMock()
     supplemental = AsyncMock()
     supplemental.async_refresh.side_effect = RuntimeError("source failed")
     supplemental.async_shutdown.side_effect = [
         RuntimeError("shutdown failed"),
+        RuntimeError("still busy"),
         None,
     ]
     runtime = _runtime(main_coordinator)
+    retry = mocker.patch("custom_components.sensorbridge_partheland.asyncio.sleep", new_callable=AsyncMock)
 
     await _async_start_supplemental_source(
         hass,
@@ -218,10 +264,42 @@ async def test_failed_supplemental_cleanup_is_not_entity_visible(hass):
         DWD_POLLEN_SOURCE: supplemental
     }
 
-    await hass.async_block_till_done()
+    await asyncio.wait_for(runtime.pending_supplemental_cleanup_task, 2)
 
     assert runtime.pending_supplemental_shutdowns == {}
-    assert supplemental.async_shutdown.await_count == 2
+    assert supplemental.async_shutdown.await_count == 3
+    retry.assert_awaited_once_with(1)
+
+
+async def test_unload_takes_over_pending_supplemental_shutdown(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    runtime = _runtime()
+    runtime.pending_platforms.clear()
+    entry.runtime_data = runtime
+    supplemental = AsyncMock()
+    supplemental.async_refresh.side_effect = RuntimeError("Start fehlgeschlagen")
+    supplemental.async_shutdown.side_effect = [
+        RuntimeError("Abbau fehlgeschlagen"), RuntimeError("Quelle noch belegt"), None,
+    ]
+    await _async_start_supplemental_source(hass, runtime, DWD_POLLEN_SOURCE, lambda: supplemental)
+    task = runtime.pending_supplemental_cleanup_task
+    try:
+        async with asyncio.timeout(2):
+            while supplemental.async_shutdown.await_count < 2:
+                await asyncio.sleep(0)
+        assert not task.done()
+        assert await async_unload_entry(hass, entry)
+        assert task.cancelled()
+        assert runtime.pending_supplemental_cleanup_task is None
+        assert not runtime.pending_supplemental_shutdowns
+        supplemental.async_shutdown.assert_awaited_with()
+        assert supplemental.async_shutdown.await_count == 3
+        runtime.coordinator.async_shutdown.assert_awaited_once_with()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_transient_coordinator_failure_becomes_not_ready(hass, mocker):
@@ -243,15 +321,37 @@ async def test_transient_coordinator_failure_becomes_not_ready(hass, mocker):
 
 async def test_setup_cancellation_cleans_started_runtime(hass, mocker):
     coordinator = AsyncMock()
-    coordinator.async_start.side_effect = asyncio.CancelledError()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def pending_refresh():
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    async def cancel_after_refresh_started():
+        await asyncio.wait_for(started.wait(), 2)
+        raise asyncio.CancelledError
+
+    supplemental = AsyncMock()
+    supplemental.async_refresh.side_effect = pending_refresh
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.coordinator.DwdPollenCoordinator",
+        return_value=supplemental,
+    )
+    coordinator.async_start.side_effect = cancel_after_refresh_started
     runtime = _runtime(coordinator)
     _prepare_setup(hass, mocker, [runtime])
-    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_INCLUDE_DWD_POLLEN: True})
     entry.add_to_hass(hass)
 
     with pytest.raises(asyncio.CancelledError):
         await async_setup_entry(hass, entry)
 
+    assert cancelled.is_set()
+    supplemental.async_shutdown.assert_awaited_once_with()
     coordinator.async_shutdown.assert_awaited_once_with()
     assert entry.runtime_data is None
 
@@ -316,7 +416,8 @@ async def test_failed_platform_unload_keeps_runtime_active(hass, mocker):
     assert entry.runtime_data is runtime
 
 
-async def test_platform_unload_is_retried_before_failed_unload(hass, mocker):
+@pytest.mark.parametrize("first_result", [False, ValueError("Plattform belegt")])
+async def test_platform_unload_is_retried_before_failed_unload(hass, mocker, first_result):
     coordinator = AsyncMock()
     runtime = _runtime(coordinator)
     entry = MockConfigEntry(domain=DOMAIN, data={})
@@ -326,8 +427,10 @@ async def test_platform_unload_is_retried_before_failed_unload(hass, mocker):
 
     async def _unload_platform(_entry, platform):
         platform_attempts[platform] = platform_attempts.get(platform, 0) + 1
-        if platform == str(PLATFORMS[-1]):
-            return platform_attempts[platform] > 1
+        if platform == str(PLATFORMS[-1]) and platform_attempts[platform] == 1:
+            if isinstance(first_result, Exception):
+                raise first_result
+            return first_result
         return True
 
     unload_platform = mocker.patch.object(
@@ -345,6 +448,36 @@ async def test_platform_unload_is_retried_before_failed_unload(hass, mocker):
     )
     assert platform_attempts[str(PLATFORMS[-1])] == 2
     coordinator.async_shutdown.assert_awaited_once_with()
+    assert entry.runtime_data is None
+
+
+async def test_unload_before_platform_start_and_repeated_unload(hass, mocker):
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    runtime = _runtime()
+    runtime.pending_platforms.clear()
+    entry.runtime_data = runtime
+    unload = mocker.patch.object(hass.config_entries, "async_forward_entry_unload")
+
+    assert await async_unload_entry(hass, entry)
+    assert entry.runtime_data is None
+    assert await async_unload_entry(hass, entry)
+    unload.assert_not_awaited()
+    runtime.coordinator.async_shutdown.assert_awaited_once_with()
+
+
+async def test_unload_accepts_a_platform_that_never_started(hass, mocker):
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    runtime = _runtime()
+    entry.runtime_data = runtime
+    unload = mocker.patch.object(
+        hass.config_entries, "async_forward_entry_unload",
+        side_effect=ValueError("Platform sensor was never loaded"),
+    )
+    assert await async_unload_entry(hass, entry)
+    unload.assert_awaited_once_with(entry, "sensor")
+    runtime.coordinator.async_shutdown.assert_awaited_once_with()
     assert entry.runtime_data is None
 
 
@@ -376,15 +509,15 @@ async def test_successful_unload_shuts_runtime_down_once(hass, mocker):
     assert entry.runtime_data is None
 
 
+@pytest.mark.parametrize("failures", [1, 2])
 async def test_unload_retries_failed_runtime_resources_internally(
-    hass, mocker
+    hass, mocker, failures
 ):
     coordinator = AsyncMock()
     failed_supplemental = AsyncMock()
     failed_supplemental.async_shutdown.side_effect = [
-        RuntimeError("shutdown failed"),
-        None,
-    ]
+        RuntimeError("shutdown failed") for _ in range(failures)
+    ] + [None]
     successful_supplemental = AsyncMock()
     runtime = _runtime(
         coordinator,
@@ -408,64 +541,40 @@ async def test_unload_retries_failed_runtime_resources_internally(
     assert unload_platform.await_count == len(PLATFORMS)
     coordinator.async_shutdown.assert_awaited_once_with()
     successful_supplemental.async_shutdown.assert_awaited_once_with()
-    assert failed_supplemental.async_shutdown.await_count == 2
+    assert failed_supplemental.async_shutdown.await_count == failures + 1
     assert entry.runtime_data is None
 
 
-async def test_unload_does_not_enter_failed_unload_after_platforms_are_gone(
-    hass, mocker
+@pytest.mark.parametrize("failed_source", ["mqtt", DWD_POLLEN_SOURCE])
+async def test_incomplete_shutdown_reports_failed_unload_to_home_assistant(
+    hass, mocker, failed_source
 ):
     coordinator = AsyncMock()
-    failed_supplemental = AsyncMock()
-    failed_supplemental.async_shutdown.side_effect = RuntimeError(
-        "shutdown failed"
+    pollen = AsyncMock()
+    runtime = _runtime(coordinator, {DWD_POLLEN_SOURCE: pollen})
+    failed, successful = (
+        (coordinator, pollen) if failed_source == "mqtt" else (pollen, coordinator)
     )
-    runtime = _runtime(
-        coordinator,
-        {DWD_POLLEN_SOURCE: failed_supplemental},
-    )
-    entry = MockConfigEntry(domain=DOMAIN, data={})
+    failed.async_shutdown.side_effect = RuntimeError("shutdown failed")
+    _prepare_setup(hass, mocker, [runtime])
+    entry = MockConfigEntry(domain=DOMAIN, version=CONFIG_ENTRY_VERSION, data={})
     entry.add_to_hass(hass)
-    entry.runtime_data = runtime
+    assert await hass.config_entries.async_setup(entry.entry_id)
     unload_platform = mocker.patch.object(
         hass.config_entries,
         "async_forward_entry_unload",
         new_callable=AsyncMock,
         return_value=True,
     )
-    schedule_cleanup = mocker.patch(
-        "custom_components.sensorbridge_partheland."
-        "_async_schedule_pending_runtime_cleanup"
-    )
 
-    assert await async_unload_entry(hass, entry) is True
-
+    assert await hass.config_entries.async_unload(entry.entry_id) is False
+    assert entry.state is ConfigEntryState.FAILED_UNLOAD
+    assert entry.runtime_data is runtime
     assert unload_platform.await_count == len(PLATFORMS)
-    assert failed_supplemental.async_shutdown.await_count == 3
-    coordinator.async_shutdown.assert_awaited_once_with()
-    assert entry.runtime_data is None
-    assert (
-        hass.data[DOMAIN][_PENDING_RUNTIME_SHUTDOWNS][entry.entry_id]
-        is runtime
-    )
-    schedule_cleanup.assert_called_once_with(hass, entry, runtime)
-
-    create_runtime = mocker.patch(
-        "custom_components.sensorbridge_partheland._async_create_runtime",
-        new_callable=AsyncMock,
-    )
-    with pytest.raises(
-        ConfigEntryNotReady,
-        match="Ausstehende SensorBridge-Runtime",
-    ):
-        await async_setup_entry(hass, entry)
-
-    assert failed_supplemental.async_shutdown.await_count == 6
-    create_runtime.assert_not_awaited()
-    assert (
-        hass.data[DOMAIN][_PENDING_RUNTIME_SHUTDOWNS][entry.entry_id]
-        is runtime
-    )
+    assert failed.async_shutdown.await_count == 3
+    successful.async_shutdown.assert_awaited_once_with()
+    assert _PENDING_RUNTIME_SHUTDOWNS not in hass.data.get(DOMAIN, {})
+    assert _PENDING_RUNTIME_TASKS not in hass.data.get(DOMAIN, {})
 
 
 async def test_pending_runtime_cleanup_retries_without_followup_setup(
@@ -486,6 +595,7 @@ async def test_pending_runtime_cleanup_retries_without_followup_setup(
     runtime.platforms_unloaded = True
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
+    entry.runtime_data = runtime
     entry_id = entry.entry_id
     hass.data.setdefault(DOMAIN, {})[_PENDING_RUNTIME_SHUTDOWNS] = {
         entry_id: runtime
@@ -495,8 +605,14 @@ async def test_pending_runtime_cleanup_retries_without_followup_setup(
         new_callable=AsyncMock,
     )
 
-    await _async_retry_pending_runtime_shutdown(hass, entry, runtime)
+    _async_schedule_pending_runtime_cleanup(hass, entry, runtime)
+    task = hass.data[DOMAIN][_PENDING_RUNTIME_TASKS][entry_id][1]
+    _async_schedule_pending_runtime_cleanup(hass, entry, runtime)
+    assert hass.data[DOMAIN][_PENDING_RUNTIME_TASKS][entry_id][1] is task
+    await asyncio.wait_for(task, 2)
 
+    assert entry.runtime_data is None
+    assert _PENDING_RUNTIME_TASKS not in hass.data[DOMAIN]
     assert failed_supplemental.async_shutdown.await_count == 4
     coordinator.async_shutdown.assert_awaited_once_with()
     sleep.assert_awaited_once_with(1)
@@ -630,6 +746,13 @@ async def test_failed_setup_schedules_incomplete_runtime_shutdown(
         is runtime
     )
     schedule_cleanup.assert_called_once_with(hass, entry, runtime)
+
+    with pytest.raises(ConfigEntryNotReady, match="Ausstehende SensorBridge-Runtime"):
+        await async_setup_entry(hass, entry)
+
+    assert coordinator.async_shutdown.await_count == 6
+    forward_entry_setups.assert_awaited_once()
+    assert hass.data[DOMAIN][_PENDING_RUNTIME_SHUTDOWNS][entry.entry_id] is runtime
 
 
 @pytest.mark.parametrize(
@@ -766,29 +889,26 @@ async def test_coordinator_preserves_unexpected_start_error():
     coordinator.error_handler.handle_error.assert_awaited_once()
 
 
-async def test_mqtt_connection_events_are_scoped_to_entry():
-    coordinator = object.__new__(SensorBridgeCoordinator)
-    coordinator.entry = Mock(entry_id="entry-a")
-    coordinator._sensor_data = {}
-    coordinator.async_set_updated_data = Mock()
-    coordinator.async_set_update_error = Mock()
-
-    await coordinator._on_mqtt_connected_event(
-        Mock(data={"entry_id": "entry-b"})
+async def test_mqtt_connection_events_are_scoped_to_entry(hass):
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="entry-a", data={})
+    entry.add_to_hass(hass)
+    coordinator = SensorBridgeCoordinator(
+        hass, entry, Mock(), Mock(is_connected=True), Mock(), Mock(), Mock()
     )
-    await coordinator._on_mqtt_disconnected_event(
-        Mock(data={"entry_id": "entry-b"})
-    )
-    coordinator.async_set_updated_data.assert_not_called()
-
-    await coordinator._on_mqtt_connected_event(
-        Mock(data={"entry_id": "entry-a"})
-    )
-    await coordinator._on_mqtt_disconnected_event(
-        Mock(data={"entry_id": "entry-a"})
-    )
-    coordinator.async_set_updated_data.assert_called_once_with({})
-    coordinator.async_set_update_error.assert_called_once()
+    notify = Mock()
+    remove_listener = coordinator.async_add_listener(notify)
+    try:
+        for handler in (coordinator._on_mqtt_connected_event, coordinator._on_mqtt_disconnected_event):
+            await handler(Mock(data={"entry_id": "entry-b"}))
+        notify.assert_not_called()
+        await coordinator._on_mqtt_connected_event(Mock(data={"entry_id": "entry-a"}))
+        assert notify.call_count == 1
+        await coordinator._on_mqtt_disconnected_event(Mock(data={"entry_id": "entry-a"}))
+        assert notify.call_count == 2
+        assert not coordinator.last_update_success
+    finally:
+        remove_listener()
+        await DataUpdateCoordinator.async_shutdown(coordinator)
 
 
 async def test_mqtt_service_emits_entry_scoped_connection_event(hass):

@@ -73,14 +73,11 @@ def parse_geobox_brandis(
     if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
         raise GeoBoxDataError("GeoBox-Koordinaten sind ungültig")
 
-    raw_timestamp = attributes.get("de_datetime")
-    if (
-        isinstance(raw_timestamp, bool)
-        or not isinstance(raw_timestamp, (int, float))
-        or not math.isfinite(raw_timestamp)
-    ):
-        raise GeoBoxDataError("GeoBox-Messzeit fehlt")
-    measurement_time = datetime.fromtimestamp(raw_timestamp / 1000, tz=UTC)
+    raw_timestamp = _required_number(attributes.get("de_datetime"), "Messzeit")
+    try:
+        measurement_time = datetime.fromtimestamp(raw_timestamp / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError) as err:
+        raise GeoBoxDataError("GeoBox-Messzeit ist ungültig") from err
     current = now or datetime.now(UTC)
     if current.tzinfo is None:
         raise GeoBoxDataError("Aktuelle Zeit benötigt eine Zeitzone")
@@ -100,31 +97,31 @@ def parse_geobox_brandis(
 
     values = {
         "air_temperature": _optional_number(
-            attributes.get("de_ta200"), "Lufttemperatur"
+            attributes.get("de_ta200")
         ),
         "precipitation_last_hour": _optional_nonnegative(
-            attributes.get("de_prec"), "Niederschlag letzte Stunde"
+            attributes.get("de_prec")
         ),
         "precipitation_today": (
             _optional_nonnegative(
-                attributes.get("de_prec_sum"), "Tagesniederschlag"
+                attributes.get("de_prec_sum")
             )
             if same_local_day
             else None
         ),
         "relative_humidity": _optional_number(
-            attributes.get("de_rh200"), "Relative Luftfeuchte"
+            attributes.get("de_rh200")
         ),
         "solar_radiation_last_hour": _optional_nonnegative(
-            attributes.get("de_gr200"), "Globalstrahlung letzte Stunde"
+            attributes.get("de_gr200")
         ),
         "wind_speed": _optional_nonnegative(
-            attributes.get("de_wv200"), "Windgeschwindigkeit"
+            attributes.get("de_wv200")
         ),
     }
     humidity = values["relative_humidity"]
     if humidity is not None and not 0 <= humidity <= 100:
-        raise GeoBoxDataError("GeoBox-Luftfeuchte ist ungültig")
+        values["relative_humidity"] = None
 
     return {
         "station_id": GEOBOX_BRANDIS_STATION_ID,
@@ -138,27 +135,30 @@ def parse_geobox_brandis(
 
 
 def _required_number(value: Any, label: str) -> float:
-    parsed = _optional_number(value, label)
+    parsed = _optional_number(value)
     if parsed is None:
         raise GeoBoxDataError(f"GeoBox-{label} fehlt")
     return parsed
 
 
-def _optional_number(value: Any, label: str) -> float | None:
+def _optional_number(value: Any) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise GeoBoxDataError(f"GeoBox-{label} ist ungültig")
-    parsed = float(value)
+        return None
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(parsed):
-        raise GeoBoxDataError(f"GeoBox-{label} ist ungültig")
+        return None
     return parsed
 
 
-def _optional_nonnegative(value: Any, label: str) -> float | None:
-    parsed = _optional_number(value, label)
+def _optional_nonnegative(value: Any) -> float | None:
+    parsed = _optional_number(value)
     if parsed is not None and parsed < 0:
-        raise GeoBoxDataError(f"GeoBox-{label} ist ungültig")
+        return None
     return parsed
 
 
@@ -280,7 +280,7 @@ class GeoBoxBrandisSensor(
 
     @property
     def available(self) -> bool:
-        return super().available and self.native_value is not None
+        return super().available and bool(self.coordinator.data)
 
     @property
     def last_reset(self) -> datetime | None:

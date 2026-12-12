@@ -47,6 +47,35 @@ Die SensorBridge liest Daten von senseBox:home-Stationen und LoRaWAN-Sensoren au
 
 DWD und GeoBox sind optionale Zusatzquellen. Für die Einrichtung wählst du mindestens eine Messstelle oder einen Median aus dem SmartCity-Netz Partheland aus.
 
+SensorBridge zeigt die Messstellen aus dem Katalog des SmartCity-Netzes Partheland mit ihren öffentlichen Namen an. Die verfügbaren Mediane sind in der Integration hinterlegt. Zu Beginn ist keine Messquelle ausgewählt. Alle vier Schalter unter **Zusätzliche Datenquellen** sind ausgeschaltet. Die [Tabellen unter Integrationsoptionen](#integrationsoptionen) beschreiben die Auswahllisten und Schalter.
+
+1. Wähle **Messquelle suchen** und gib im Feld **Suchbegriff** einen Teil des Ortsnamens, des Messstellennamens, der ID oder des Typs ein, etwa „Naunhof“. Über **Alle Messquellen anzeigen** gelangst du ohne Suchbegriff zur Auswahl.
+2. Wähle die gewünschten Quellen aus und gehe auf **Weiter**. Deine Auswahl bleibt erhalten, wenn du über **Weitere Messquellen suchen** zusätzliche Messstellen oder Mediane hinzufügst. Unter **Zusätzliche Datenquellen** kannst du die DWD- und GeoBox-Quellen aktivieren.
+3. Wähle **Einrichtung abschließen**. SensorBridge prüft die Verbindung und legt nach erfolgreicher Prüfung den Integrationseintrag mit deiner Auswahl an.
+
+## Integrationsoptionen
+
+Öffne unter **Einstellungen** → **Geräte & Dienste** die Integration **SmartCity SensorBridge Partheland** und wähle beim Integrationseintrag **Optionen**. Im Dialog **Messquellen auswählen** siehst du deine bisherige Auswahl. In den Listen kannst du nach Messquellen suchen, mehrere auswählen und einzelne wieder abwählen.
+
+| Auswahlliste | Verfügbare Messquellen |
+| --- | --- |
+| **senseBox** | senseBox:home-Stationen mit Umweltmesswerten für einzelne Standorte |
+| **Wasserstand** | Messstellen für Wasserstand oder Wassertiefe |
+| **Temperatur und Feuchte** | Temperaturmessstellen sowie Boden- und Blattsensoren |
+| **Weitere Messquellen** | Messquellen ohne passende Gerätegruppe. Diese Liste erscheint nur, wenn solche Quellen zur Auswahl stehen. |
+| **Mediane** | Medianwerte aus mehreren Messstellen für einen Ort oder das gesamte Partheland |
+
+Die vier Schalter für Zusatzquellen kannst du einzeln aktivieren oder deaktivieren.
+
+| Schalter | Daten der Zusatzquelle |
+| --- | --- |
+| **Pollenflug (DWD, Tiefland Sachsen)** | Erwartete Belastung durch acht Pollenarten heute, morgen und übermorgen |
+| **Niederschlag (DWD, Brandis)** | Niederschlagsmenge in Brandis für die letzte Stunde und den laufenden Tag |
+| **Niederschlag (DWD, Belgershain)** | Niederschlagsmenge in Belgershain für die letzte Stunde und den laufenden Tag |
+| **Agrarwetter (GeoBox, Brandis)** | Lufttemperatur, Luftfeuchte, Niederschlag, Globalstrahlung und Windgeschwindigkeit in Brandis |
+
+Mindestens eine Messstelle oder ein Median muss ausgewählt bleiben. Mit **Speichern** übernimmt SensorBridge die Änderungen. Schließt du den Dialog ohne zu speichern, bleibt die bisherige Auswahl erhalten.
+
 ## Wenn keine Daten ankommen
 
 - Prüfe, ob die Integration korrekt installiert ist
