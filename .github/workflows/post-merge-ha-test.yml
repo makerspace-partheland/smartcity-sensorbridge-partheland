@@ -140,6 +140,7 @@ jobs:
         uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ steps.test-stack.outputs.python_version }}
+          check-latest: true
 
       - name: Testabhängigkeiten installieren
         if: steps.previous.outputs.passed != 'true'
