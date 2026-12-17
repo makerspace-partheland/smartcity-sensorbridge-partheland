@@ -8,20 +8,22 @@ Diese Custom Integration holt Umweltdaten aus dem SmartCity-Netzwerk Partheland 
 
 Die SensorBridge liest Daten von senseBox:home-Stationen und LoRaWAN-Sensoren aus der Region Partheland. Dazu kommen Medianwerte, die aus mehreren Stationen pro Ort oder für das gesamte Partheland berechnet werden.
 
-## Messwerte der senseBox:home-Stationen
+## Unterstützte Geräte
 
-- **Temperatur**: Lufttemperatur
-- **Luftfeuchte**: relative Luftfeuchte
-- **Luftdruck**: atmosphärischer Druck
-- **Feinstaub**: PM10- und PM2.5-Werte
-- **Beleuchtungsstärke**: Lichtintensität
-- **UV-Intensität**: Sonnenstrahlung
-- **Lautstärke**: Umgebungsgeräusche
+Im SmartCity-Netz Partheland deckt SensorBridge vier Gerätegruppen ab. Maßgeblich ist dabei die Zuordnung der Messstelle im Katalog. Auch Selbstbausensoren, die Messdaten per HTTP hochladen, werden unterstützt, sofern sie zu einer dieser Gruppen gehören. Die [API-Dokumentation zum Messdaten-Upload](https://api-docs.makerspace-partheland.de/#/Ingest/uploadMeasurements) beschreibt, wie du die Daten übermittelst.
 
-## Messwerte der LoRaWAN-Sensoren
+| Gerätegruppe | Beispiele für Messwerte |
+| --- | --- |
+| senseBox:home-Stationen | Lufttemperatur, relative Luftfeuchte, Luftdruck, Feinstaub (PM10 und PM2.5), Beleuchtungsstärke, UV-Intensität und Lautstärke |
+| Temperaturmessstellen | Luft-, Wasser- und Bodentemperatur |
+| Wasserstandsmessstellen | Wasserstand und Wassertiefe |
+| Boden- und Blattsensoren | Bodenfeuchte, Bodentemperatur, Bodenleitfähigkeit, Blattfeuchte und Blatttemperatur |
 
-- **Temperatursensoren**: Luft- und Wassertemperaturen
-- **Wasserpegel**: Pegelstände von Gewässern
+Die Messwerte, die eine Station liefert, hängen von ihrer Ausstattung ab. Beispielsweise zählt eine senseBox mit zusätzlichem Windsensor weiterhin zur Gruppe der senseBox:home-Stationen.
+
+Messstellen mit unbekanntem Gerätetyp stehen nicht zur Neuauswahl bereit. In SensorBridge kannst du eigene MQTT-Topics nicht direkt eintragen.
+
+Du kannst neben einzelnen Messstellen auch [Mediane und Zusatzquellen](#integrationsoptionen) auswählen.
 
 ## Was vorher installiert sein muss
 
@@ -75,6 +77,106 @@ Die vier Schalter für Zusatzquellen kannst du einzeln aktivieren oder deaktivie
 | **Agrarwetter (GeoBox, Brandis)** | Lufttemperatur, Luftfeuchte, Niederschlag, Globalstrahlung und Windgeschwindigkeit in Brandis |
 
 Mindestens eine Messstelle oder ein Median muss ausgewählt bleiben. Mit **Speichern** übernimmt SensorBridge die Änderungen. Schließt du den Dialog ohne zu speichern, bleibt die bisherige Auswahl erhalten.
+
+## Aktualisierung der Messwerte
+
+SensorBridge übernimmt neue Messwerte der ausgewählten Messstellen und Mediane, sobald sie über MQTT eintreffen. Die Messquellen senden in unterschiedlichen Abständen. Alle 30 Sekunden prüft SensorBridge die MQTT-Verbindung und die Abonnements. Dabei fragt die Integration keine Messwerte ab.
+
+Alle 15 Minuten prüft SensorBridge im Katalog, ob für die ausgewählten Messstellen neue Sensoren verfügbar sind. Diese Sensoren fügt die Integration automatisch hinzu. Neue Messstellen wählst du selbst aus.
+
+### Wann gelten Messwerte als veraltet?
+
+Bei aktivem MQTT-Abonnement zählt die Zeit seit dem letzten empfangenen Messwert. Liegt noch kein Messwert vor, beginnt die Frist mit der Bestätigung des Abonnements.
+
+| Messquelle | Frist ohne neuen Messwert |
+| --- | --- |
+| senseBox | 15 Minuten |
+| Parthe 1 und Parthe 2 | 90 Minuten |
+| Übrige Messstellen und Mediane | 30 Minuten |
+
+Verstreicht die Frist ohne neuen Messwert, wechselt der **Gerätestatus** auf **Veraltet**. Home Assistant zeigt die Messwerte der betroffenen Quelle dann als **Nicht verfügbar** an.
+
+### Wie oft werden Zusatzquellen abgefragt?
+
+SensorBridge ruft die Daten der aktivierten Zusatzquellen beim Start der Integration ab. Danach ruft SensorBridge die Pollenflugvorhersage des DWD stündlich ab, die Niederschlagsdaten des DWD und das Agrarwetter von GeoBox alle 15 Minuten.
+
+## Beispiele für Automationen
+
+Beide Beispiele sind für `automations.yaml` vorgesehen. Du kannst sie einzeln oder gemeinsam an die vorhandene Liste anhängen. Ersetze die Entitäts-IDs durch die IDs aus deiner Installation. Du findest sie unter **Einstellungen** → **Geräte & Dienste** → **Entitäten**. Die Schwellenwerte kannst du anpassen.
+
+### Klinga: Innenbeleuchtung bei nachlassendem Tageslicht
+
+Für die [tageslichtabhängige Innenbeleuchtung in Klinga](https://makerspace-partheland.de/projekte/smart-city/praxisbeispiele/#tageslichtabh%C3%A4ngige-innenbeleuchtung-beispiel-klinga) brauchst du den Median Klinga und eine dimmbare Lampe. Sinkt die Beleuchtungsstärke im Freien unter 100 Lux, erhöht Home Assistant die Helligkeit der eingeschalteten Lampe einmalig um 20 Prozentpunkte. Eine ausgeschaltete Lampe bleibt aus.
+
+```yaml
+- alias: "Klinga: Wohnzimmer bei wenig Tageslicht aufhellen"
+  triggers:
+    - trigger: numeric_state
+      entity_id: sensor.median_klinga_beleuchtungsstaerke
+      below: 100
+  conditions:
+    - condition: state
+      entity_id: light.wohnzimmer
+      state: "on"
+  actions:
+    - action: light.turn_on
+      target:
+        entity_id: light.wohnzimmer
+      data:
+        brightness_step_pct: 20
+```
+
+### Belgershain: Den Keller lüften
+
+Für die [Kellerentlüftung in Belgershain](https://makerspace-partheland.de/projekte/smart-city/praxisbeispiele/#kellerentl%C3%BCftung-beispiel-belgershain) brauchst du den Median Belgershain sowie einen Temperatur- und Feuchtesensor im Keller. Beide Temperaturwerte müssen in °C und beide Werte der relativen Luftfeuchtigkeit in Prozent vorliegen.
+
+Die Automation berechnet aus diesen vier Werten die absolute Luftfeuchtigkeit innen und außen. Sobald die Außenluft pro Kubikmeter mindestens 1 g weniger Wasserdampf enthält als die Kellerluft, zeigt Home Assistant eine Benachrichtigung an. Fehlt ein Messwert, bleibt die Empfehlung aus.
+
+```yaml
+- alias: "Belgershain: Lüften im Keller empfehlen"
+  triggers:
+    - trigger: template
+      value_template: >-
+        {% set t_aussen = states('sensor.median_belgershain_temperatur') | float(none) %}
+        {% set r_aussen = states('sensor.median_belgershain_luftfeuchte') | float(none) %}
+        {% set t_keller = states('sensor.keller_temperatur') | float(none) %}
+        {% set r_keller = states('sensor.keller_luftfeuchtigkeit') | float(none) %}
+        {% macro absolut(t, r) -%}
+          {{ 216.7 * 6.112 * (r / 100) * e ** (17.62 * t / (243.12 + t)) / (273.15 + t) }}
+        {%- endmacro %}
+        {{ none not in [t_aussen, r_aussen, t_keller, r_keller]
+           and 0 <= r_aussen <= 100 and 0 <= r_keller <= 100
+           and (absolut(t_keller, r_keller) | float)
+               - (absolut(t_aussen, r_aussen) | float) >= 1 }}
+  actions:
+    - action: persistent_notification.create
+      data:
+        notification_id: keller_lueften
+        title: "Keller lüften"
+        message: "Die Außenluft ist trockener als die Kellerluft. Kurzes Lüften kann Feuchtigkeit abführen."
+```
+
+## Bekannte Einschränkungen
+
+### Messstellenauswahl
+
+Du kannst keine Messstellen hinzufügen, die im Katalog als geplant, defekt oder offline verzeichnet sind. Dies gilt ebenfalls, wenn der Zeitpunkt der letzten Meldung fehlt, ungültig ist oder mehr als 30 Tage zurückliegt. Bereits ausgewählte Messstellen bleiben erhalten.
+
+### Erster Messwert
+
+Bis zur ersten Übertragung kann Home Assistant nach der Einrichtung **Unbekannt** anzeigen. Bei einer stündlich sendenden Messstelle kann die Wartezeit bis zu einer Stunde betragen.
+
+### Messverlauf
+
+SensorBridge lädt keine historischen MQTT-Messreihen nach. Nach einem Neustart stellt die Integration die zuletzt gespeicherten Messwerte mit ihrem ursprünglichen Empfangszeitpunkt wieder her. Lücken im Verlauf bleiben bestehen.
+
+### Niederschlag
+
+Fehlen einzelne Messwerte des Deutschen Wetterdienstes (DWD), zeigt Home Assistant für die betroffene Stunden- oder Tagessumme **Unbekannt** an.
+
+### Einrichtung
+
+Du kannst SensorBridge pro Home-Assistant-Instanz nur einmal einrichten. Weitere Messquellen wählst du in den [Integrationsoptionen](#integrationsoptionen) aus.
 
 ## Wenn keine Daten ankommen
 
