@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EntityCategory
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
 from pytest_homeassistant.common import MockConfigEntry
@@ -118,6 +119,107 @@ async def sensor_entry(hass, mocker):
     )
     if entry.state is ConfigEntryState.LOADED:
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_uv_readings_are_converted_to_watts_per_square_metre(hass, sensor_entry):
+    sensor_entry.api.return_value = [
+        _station("station", "temperature", "uv"),
+        _station("removed", "temperature"),
+    ]
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    registry = er.async_get(hass)
+    uv_id = registry.async_get_entity_id("sensor", DOMAIN, "station_uv")
+    temperature_id = registry.async_get_entity_id("sensor", DOMAIN, "station_temperature")
+    assert uv_id is not None and temperature_id is not None
+
+    for payload, expected in (
+        (b'{"fields":{"UV-Intensitaet":50,"Temperatur":18.4}}', 0.5),
+        (b'{"fields":{"uv":1234,"Temperatur":18.4}}', 12.34),
+        (b'{"fields":{"UV-Intensitaet":0,"Temperatur":18.4}}', 0),
+    ):
+        await sensor_entry.coordinator._handle_mqtt_message("senseBox:home/station", payload)
+        await hass.async_block_till_done()
+        state = hass.states.get(uv_id)
+        assert float(state.state) == pytest.approx(expected)
+        assert state.attributes["unit_of_measurement"] == "W/m²"
+        assert state.attributes["device_class"] == "irradiance"
+        assert float(hass.states.get(temperature_id).state) == 18.4
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_sensebox_case_temperature_is_diagnostic(hass, sensor_entry, legacy):
+    registry = er.async_get(hass)
+    if legacy:
+        old = registry.async_get_or_create(
+            "sensor", DOMAIN, "station_GehaeuseTemp",
+            config_entry=sensor_entry.entry, suggested_object_id="meine_gehaeusetemperatur",
+        )
+    sensor_entry.api.return_value = [
+        _station("station", "temperature", "temperature_case"),
+        _station("removed", "temperature"),
+    ]
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    case_id = registry.async_get_entity_id("sensor", DOMAIN, "station_temperature_case")
+    if legacy:
+        assert case_id is None
+        case_id = registry.async_get_entity_id("sensor", DOMAIN, "station_GehaeuseTemp")
+        assert case_id == old.entity_id
+    air_id = registry.async_get_entity_id("sensor", DOMAIN, "station_temperature")
+    assert case_id is not None and air_id is not None
+    assert registry.async_get(case_id).entity_category is EntityCategory.DIAGNOSTIC
+    assert registry.async_get(air_id).entity_category is None
+    if not legacy:
+        assert registry.async_get(case_id).disabled_by is er.RegistryEntryDisabler.INTEGRATION
+        assert hass.states.get(case_id) is None
+        registry.async_update_entity(case_id, disabled_by=None)
+        assert await hass.config_entries.async_reload(sensor_entry.entry.entry_id)
+        await hass.async_block_till_done()
+    assert registry.async_get(case_id).disabled_by is None
+
+    await sensor_entry.coordinator._handle_mqtt_message(
+        "senseBox:home/station", b'{"fields":{"Temperatur":17.5,"GehaeuseTemp":21.5}}'
+    )
+    await hass.async_block_till_done()
+    assert float(hass.states.get(case_id).state) == 21.5
+    assert float(hass.states.get(air_id).state) == 17.5
+
+
+async def test_optional_sensors_preserve_user_choices_on_reload(hass, sensor_entry):
+    registry = er.async_get(hass)
+    optional = ("temperature_case", "noise_max", "pm10_max", "pm2_5_max")
+    regular = ("temperature", "noise", "pm10", "pm2_5")
+    sensor_entry.api.return_value = [
+        _station("station", *regular, *optional),
+        _station("removed", "temperature"),
+    ]
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    ids = {
+        field: registry.async_get_entity_id("sensor", DOMAIN, f"station_{field}")
+        for field in (*optional, *regular, "__device_meta")
+    }
+    assert all(ids.values())
+    for field, entity_id in ids.items():
+        if field in optional:
+            assert registry.async_get(entity_id).disabled_by is er.RegistryEntryDisabler.INTEGRATION
+            assert hass.states.get(entity_id) is None
+        else:
+            assert registry.async_get(entity_id).disabled_by is None
+            assert hass.states.get(entity_id) is not None
+
+    registry.async_update_entity(ids["noise_max"], disabled_by=None)
+    registry.async_update_entity(ids["pm10_max"], disabled_by=er.RegistryEntryDisabler.USER)
+    registry.async_update_entity(ids["pm2_5"], disabled_by=er.RegistryEntryDisabler.USER)
+    before = {key: registry.async_get(eid).disabled_by for key, eid in ids.items()}
+    assert await hass.config_entries.async_reload(sensor_entry.entry.entry_id)
+    await hass.async_block_till_done()
+    for field, entity_id in ids.items():
+        assert registry.async_get_entity_id("sensor", DOMAIN, f"station_{field}") == entity_id
+        assert registry.async_get(entity_id).disabled_by is before[field]
+        assert (hass.states.get(entity_id) is None) == (before[field] is not None)
 
 
 async def test_catalog_adds_new_fields_and_keeps_recent_fields_after_an_outage(

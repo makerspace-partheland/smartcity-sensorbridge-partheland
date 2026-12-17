@@ -20,7 +20,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import StateType
@@ -44,6 +44,7 @@ from .translation_helper import sensor_translation_key
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
 _CATALOG_REFRESH_INTERVAL = timedelta(minutes=15)
+_DISABLED_BY_DEFAULT = frozenset({"temperature_case", "noise_max", "pm10_max", "pm2_5_max"})
 
 
 async def async_setup_entry(
@@ -348,6 +349,12 @@ async def create_device_entities(
             entity = SensorBridgeSensor(
                 coordinator, entity_data, config_service
             )
+            await entity.async_prepare_measurement()
+            if device_type == "sensebox":
+                if sensor_name in _DISABLED_BY_DEFAULT:
+                    entity._attr_entity_registry_enabled_default = False
+                if sensor_name == "temperature_case":
+                    entity._attr_entity_category = EntityCategory.DIAGNOSTIC
             entities.append(entity)
 
         return entities
@@ -454,6 +461,7 @@ async def create_median_entities(
             entity = SensorBridgeSensor(
                 coordinator, entity_data, config_service
             )
+            await entity.async_prepare_measurement()
             entities.append(entity)
 
         return entities
@@ -528,7 +536,8 @@ class SensorBridgeSensor(SensorEntity):
 
         # State-Class bestimmen
         if sensor_name == "__device_meta":
-            # Meta-Entity liefert textuellen Status (online/stale/offline)
+            self._attr_device_class = SensorDeviceClass.ENUM
+            self._attr_options = ["Online", "Offline", "Veraltet"]
             self._attr_state_class = None
         else:
             self._attr_state_class = SensorStateClass.MEASUREMENT
@@ -544,8 +553,11 @@ class SensorBridgeSensor(SensorEntity):
             "identifiers": {(DOMAIN, device_id)},
             "name": device_name,
             "manufacturer": MANUFACTURER,
-            "model": device_id,
+            "model": None,
         }
+
+        if entity_data.get("attributes", {}).get("device_type") == "median":
+            device_info_kwargs["entry_type"] = DeviceEntryType.SERVICE
 
         if configuration_url:
             device_info_kwargs["configuration_url"] = configuration_url
@@ -602,6 +614,19 @@ class SensorBridgeSensor(SensorEntity):
             "SensorBridge sensor added to hass: %s", self._attr_unique_id
         )
 
+    async def async_prepare_measurement(self) -> None:
+        """Setzt Klasse und Einheit vor der Registrierung in Home Assistant."""
+        sensor_name = self.entity_data["sensor_type"]
+        mapping = await self.config_service.get_field_mapping()
+        units = mapping.get("units")
+        classes = mapping.get("device_classes")
+        unit = units.get(sensor_name) if isinstance(units, dict) else None
+        if isinstance(unit, str) and unit:
+            self._attr_native_unit_of_measurement = unit
+        class_name = classes.get(sensor_name) if isinstance(classes, dict) else None
+        if isinstance(class_name, str) and class_name:
+            self._attr_device_class = await self._get_device_class(class_name)
+
     async def _load_sensor_attributes(self) -> None:
         """Lädt die Sensor-Attribute aus der Konfiguration."""
         try:
@@ -609,28 +634,7 @@ class SensorBridgeSensor(SensorEntity):
             sensor_name = (
                 raw_sensor_name if isinstance(raw_sensor_name, str) else ""
             )
-
-            # Field-Mapping laden
-            field_mapping = await self.config_service.get_field_mapping()
-            units = field_mapping.get("units")
-            device_classes = field_mapping.get("device_classes")
-            if not isinstance(units, dict):
-                units = {}
-            if not isinstance(device_classes, dict):
-                device_classes = {}
-
-            # Unit setzen
-            unit = units.get(sensor_name)
-            if isinstance(unit, str) and unit:
-                self._attr_native_unit_of_measurement = unit
-
-            # Device-Class setzen
-            device_class_str = device_classes.get(sensor_name)
-            if isinstance(device_class_str, str) and device_class_str:
-                self._attr_device_class = await self._get_device_class(
-                    device_class_str
-                )
-
+            device_class_str = self._attr_device_class.name if self._attr_device_class else None
             # Icon setzen (für Meta explizit lassen)
             if sensor_name != "__device_meta":
                 self._attr_icon = await self._get_sensor_icon(
@@ -653,33 +657,13 @@ class SensorBridgeSensor(SensorEntity):
                 _LOGGER.debug("Konnte übersetzten Namen nicht laden: %s", name_err)
                 self._attr_name = sensor_name
 
-            # Device-Info setzen (ohne via_device)
-            device_id = self.entity_data.get("device_id")
-            if device_id:
-                external_urls = self.entity_data.get("external_urls", {})
-                makerspace_url = external_urls.get("makerspace")
-                opensensemap_url = external_urls.get("openSenseMap")
-
-                configuration_url = makerspace_url or opensensemap_url
-
-                device_info_kwargs: Dict[str, Any] = {
-                    "identifiers": {(DOMAIN, device_id)},
-                    "name": self.entity_data.get("device_name", device_id),
-                    "manufacturer": MANUFACTURER,
-                    "model": device_id,
-                }
-                if configuration_url:
-                    device_info_kwargs["configuration_url"] = configuration_url
-
-                self._attr_device_info = DeviceInfo(**device_info_kwargs)
-
             _LOGGER.info(
                 "Sensor attributes loaded for %s: "
                 "translation_key='%s', unit='%s', device_class='%s', "
                 "icon='%s'",
                 self._attr_unique_id,
                 self._attr_translation_key,
-                unit,
+                self._attr_native_unit_of_measurement,
                 device_class_str,
                 self._attr_icon,
             )

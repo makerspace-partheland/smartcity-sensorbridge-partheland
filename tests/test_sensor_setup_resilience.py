@@ -200,6 +200,7 @@ async def test_median_only_setup_adds_median_sensors_without_catalog_timer(hass,
     entry = MockConfigEntry(domain=DOMAIN, data={CONF_SELECTED_MEDIAN_ENTITIES: ["median_Brandis"]})
     entry.add_to_hass(hass)
     service = AsyncMock()
+    service.get_field_mapping.return_value = {}
     service.get_median_by_id.return_value = {
         "name": "Median Brandis", "location": "Brandis", "sensors": ["Temperatur", "PM10"],
     }
@@ -220,6 +221,7 @@ async def test_median_only_setup_adds_median_sensors_without_catalog_timer(hass,
 
 async def test_water_level_is_the_first_measurement_even_when_listed_last(hass):
     service = AsyncMock()
+    service.get_field_mapping.return_value = {}
     service.get_device_by_id.return_value = {
         "name": "Parthe 1", "type": "WaterLevel", "sensors": ["temperature", "water_level"],
     }

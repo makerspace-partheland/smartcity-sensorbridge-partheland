@@ -595,8 +595,12 @@ class ConfigService(ConfigServiceProtocol):
                 device_class_mapping[enum_name] = SensorDeviceClass.TEMPERATURE
             elif enum_string == "SensorDeviceClass.HUMIDITY":
                 device_class_mapping[enum_name] = SensorDeviceClass.HUMIDITY
-            elif enum_string == "SensorDeviceClass.PRESSURE":
-                device_class_mapping[enum_name] = SensorDeviceClass.PRESSURE
+            elif enum_string == "SensorDeviceClass.ATMOSPHERIC_PRESSURE":
+                device_class_mapping[enum_name] = SensorDeviceClass.ATMOSPHERIC_PRESSURE
+            elif enum_string == "SensorDeviceClass.MOISTURE":
+                device_class_mapping[enum_name] = SensorDeviceClass.MOISTURE
+            elif enum_string == "SensorDeviceClass.DISTANCE":
+                device_class_mapping[enum_name] = SensorDeviceClass.DISTANCE
             elif enum_string == "SensorDeviceClass.PM25":
                 device_class_mapping[enum_name] = SensorDeviceClass.PM25
             elif enum_string == "SensorDeviceClass.PM10":
@@ -612,7 +616,6 @@ class ConfigService(ConfigServiceProtocol):
                     SensorDeviceClass.CONDUCTIVITY
                 )
             elif enum_string == "None":
-                # Für nicht unterstützte Device Classes (wie WATER_LEVEL)
                 device_class_mapping[enum_name] = None
 
         return device_class_mapping

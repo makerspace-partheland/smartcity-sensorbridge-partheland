@@ -78,6 +78,43 @@ Die vier Schalter für Zusatzquellen kannst du einzeln aktivieren oder deaktivie
 
 Mindestens eine Messstelle oder ein Median muss ausgewählt bleiben. Mit **Speichern** übernimmt SensorBridge die Änderungen. Schließt du den Dialog ohne zu speichern, bleibt die bisherige Auswahl erhalten.
 
+## Sensoren und Funktionen
+
+### Messstellen und Mediane
+
+Für jede ausgewählte Messstelle fasst Home Assistant die Sensoren unter einem Gerät zusammen. Die [Geräteübersicht](#unterstützte-geräte) zeigt Beispiele für die jeweilige Ausstattung. Je nach Messstelle kommen etwa die Gehäusetemperatur oder Höchstwerte für Lautstärke und Feinstaub hinzu.
+
+Home Assistant zeigt jeden ausgewählten Median als eigenen Dienst an. Die sieben Messwerte sind Temperatur, Luftfeuchte, Luftdruck, Beleuchtungsstärke, Lautstärke und die Feinstaubkonzentrationen für PM10 und PM2.5.
+
+### Gerätestatus
+
+Unter **Diagnose** zeigt der **Gerätestatus** für jede Messstelle und jeden Median, ob SensorBridge Messwerte empfängt.
+
+| Zustand | Bedeutung |
+| --- | --- |
+| **Online** | Das Abonnement ist aktiv und der letzte Messwert liegt innerhalb der [Inaktivitätsfrist](#wann-gelten-messwerte-als-veraltet). |
+| **Unbekannt** | Das Abonnement ist bestätigt. Der erste Messwert steht noch aus und die Frist läuft. |
+| **Veraltet** | Das Abonnement ist aktiv, aber innerhalb der Frist ist kein Messwert eingetroffen. |
+| **Offline** | Die MQTT-Verbindung ist unterbrochen oder das Abonnement für diese Quelle ist nicht aktiv. |
+
+In den Attributen siehst du unter **MQTT verbunden** den Verbindungsstatus und unter **Inaktivitätsgrenze (Minuten)** die Frist für diese Quelle. **Zuletzt gesehen** zeigt an, wie lange der letzte Empfang zurückliegt. Bei Messstellen mit Standortdaten findest du hier auch **Breitengrad** und **Längengrad**.
+
+### Pollenflug im Tiefland Sachsen
+
+Der Deutsche Wetterdienst (DWD) liefert Vorhersagen für Hasel, Erle, Esche, Birke, Gräser, Roggen, Beifuß und Ambrosia. Der Sensor jeder Pollenart zeigt die erwartete Belastung für heute. Die Vorhersagen für die nächsten beiden Tage findest du in den Attributen **DWD-Stufe morgen** und **DWD-Stufe übermorgen**.
+
+### Niederschlag und Agrarwetter
+
+Die DWD-Stationen in Brandis und Belgershain sowie GeoBox in Brandis stellen zwei Niederschlagswerte in Millimetern bereit. **Niederschlag letzte Stunde** erfasst die Menge der vergangenen Stunde, **Niederschlag heute** die Summe seit Mitternacht. Beim DWD findest du den Zeitpunkt der letzten Messung als Attribut beider Sensoren.
+
+GeoBox liefert zusätzlich **Lufttemperatur**, **Relative Luftfeuchte** und **Windgeschwindigkeit**. **Globalstrahlung letzte Stunde** gibt die Sonnenenergie an, die in der letzten abgeschlossenen Stunde auf einen Quadratmeter gefallen ist (Wh/m²). Der Diagnosesensor **Letzte Messung** zeigt den Messzeitpunkt der Station.
+
+### Diagnosedaten herunterladen
+
+Am Integrationseintrag kannst du eine JSON-Datei mit Diagnosedaten herunterladen. SensorBridge führt darin die Konfigurationsversion, den Zustand des Eintrags sowie die Anzahl der ausgewählten Messstellen und Mediane auf. Bei geladener Integration siehst du zudem den MQTT-Verbindungsstatus, die Anzahl bestätigter Abonnements und für jede Quelle den Empfangsstatus und die Inaktivitätsfrist in Sekunden. Für aktivierte Zusatzquellen zeigt die Datei, ob der letzte Abruf erfolgreich war.
+
+SensorBridge gibt dabei keine Messstellennamen, Stations-IDs, Koordinaten, MQTT-Topics oder Messwerte aus. Home Assistant ergänzt eigene Systeminformationen.
+
 ## Aktualisierung der Messwerte
 
 SensorBridge übernimmt neue Messwerte der ausgewählten Messstellen und Mediane, sobald sie über MQTT eintreffen. Die Messquellen senden in unterschiedlichen Abständen. Alle 30 Sekunden prüft SensorBridge die MQTT-Verbindung und die Abonnements. Dabei fragt die Integration keine Messwerte ab.
@@ -178,14 +215,67 @@ Fehlen einzelne Messwerte des Deutschen Wetterdienstes (DWD), zeigt Home Assista
 
 Du kannst SensorBridge pro Home-Assistant-Instanz nur einmal einrichten. Weitere Messquellen wählst du in den [Integrationsoptionen](#integrationsoptionen) aus.
 
-## Wenn keine Daten ankommen
+## Fehlerbehebung
 
-- Prüfe, ob die Integration korrekt installiert ist
-- Schalte die Debug-Logs ein
+<details>
+<summary>Messstellenkatalog nicht erreichbar</summary>
 
-## Wenn Werte nicht plausibel wirken
+Prüfe auf der [Statusseite des Makerspace Partheland](https://status.makerspace-partheland.de/status/main), ob unter **Dienste** eine Störung gemeldet wird.
 
-Melde das Problem über GitHub Issues oder über den Kontakt unten.
+- Bei einer Störung warte, bis der betroffene Dienst wieder verfügbar ist.
+- Sind alle Dienste grün, prüfe die Internetverbindung von Home Assistant.
+
+Wähle anschließend im Einrichtungsdialog **Katalog erneut laden**.
+
+</details>
+
+<details>
+<summary>Eine Messstelle fehlt in der Auswahl</summary>
+
+Wähle bei der Einrichtung **Alle Messquellen anzeigen**, um einen ungeeigneten Suchbegriff als Ursache auszuschließen. Fehlt die Messstelle weiterhin, prüfe die [Voraussetzungen für die Messstellenauswahl](#messstellenauswahl).
+
+</details>
+
+<details>
+<summary>Die Einrichtung scheitert an der MQTT-Verbindung oder am Abonnement</summary>
+
+Prüfe, ob Home Assistant eine ausgehende Verbindung zu `mqtt.makerspace-partheland.de` über Port 443 herstellen kann.
+
+Kommt die Verbindung zustande, aber ein Abonnement wird abgelehnt, versuche die Einrichtung zunächst mit einer einzelnen Messquelle. Weitere Quellen kannst du anschließend einzeln über die [Integrationsoptionen](#integrationsoptionen) hinzufügen.
+
+</details>
+
+<details>
+<summary>Nach der Einrichtung zeigt der Gerätestatus „Unbekannt“</summary>
+
+Das Abonnement ist bestätigt, aber der erste Messwert steht noch aus. Warte auf die nächste Übertragung. Bei einer stündlich sendenden Messstelle kann das bis zu einer Stunde dauern.
+
+</details>
+
+<details>
+<summary>Der Gerätestatus zeigt „Offline“ oder „Veraltet“</summary>
+
+Bei **Offline** öffne den [Gerätestatus](#gerätestatus) und prüfe das Attribut **MQTT verbunden**. Steht dort **Nein**, prüfe die Internetverbindung von Home Assistant. Steht dort **Ja**, lade den Integrationseintrag über das Menü **⋯** neu.
+
+Bei **Veraltet** vergleiche **Zuletzt gesehen** mit der **Inaktivitätsgrenze (Minuten)**. Prüfe, ob andere Messstellen weiterhin aktuelle Werte liefern.
+
+</details>
+
+<details>
+<summary>DWD oder GeoBox liefern keine aktuellen Werte</summary>
+
+Prüfe in den [Integrationsoptionen](#integrationsoptionen), ob die betroffene Zusatzquelle aktiviert ist. Kontrolliere beim Pollenflug das Attribut **Stand der Vorhersage**. Beim DWD-Niederschlag findest du **Letzte Messung** in den Sensorattributen, bei GeoBox als eigenen Diagnosesensor.
+
+In den [Diagnosedaten](#diagnosedaten-herunterladen) siehst du, ob der letzte Abruf erfolgreich war.
+
+</details>
+
+<details>
+<summary>Ein Messwert erscheint unplausibel</summary>
+
+Vergleiche Messstelle, Messzeitpunkt und Einheit. Prüfe bei abweichenden Temperaturen beispielsweise, ob du die Lufttemperatur oder die Gehäusetemperatur ausgewählt hast.
+
+</details>
 
 ## Geräte und Entitäten entfernen
 
@@ -208,11 +298,12 @@ Melde das Problem über GitHub Issues oder über den Kontakt unten.
 
 ## Debug-Logs einschalten
 
-Füge diese Einstellung zu deiner `configuration.yaml` hinzu:
+Wenn deine `configuration.yaml` bereits einen Abschnitt `logger:` enthält, ergänze dort unter `logs:` den Eintrag für SensorBridge. Andernfalls füge den folgenden Abschnitt ein.
 
 ```yaml
 logger:
-  custom_components.sensorbridge_partheland: debug
+  logs:
+    custom_components.sensorbridge_partheland: debug
 ```
 
 ## Übersetzungen prüfen

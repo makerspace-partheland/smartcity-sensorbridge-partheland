@@ -5,6 +5,7 @@ from unittest.mock import PropertyMock
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EntityCategory
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
@@ -93,6 +94,80 @@ def offline_sources(mocker) -> None:
         mocker.patch.object(coordinator, "_async_update_data", return_value={})
 
 
+async def test_device_classes_preserve_registered_sensors_and_readings(hass, mocker, offline_sources):
+    sources = {
+        "station": ("senseBox", {"pressure": 997.5}),
+        "soil": ("Moisture", {"soil_moisture": 32.5}),
+        "leaf": ("Moisture", {"leaf_moisture": 73}),
+        "river": ("WaterLevel", {"water_level": 30.1}),
+        "tank": ("WaterLevel", {"water_depth": 84.2}),
+    }
+    metadata = {
+        key: {**_cached_station(key), "type": kind, "sensors": list(values)}
+        for key, (kind, values) in sources.items()
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=2,
+        data={
+            CONF_DEVICE_METADATA: metadata,
+            CONF_SELECTED_DEVICES: list(sources),
+            CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+        },
+    )
+    entry.add_to_hass(hass)
+    mocker.patch.object(MQTTService, "is_topic_active", return_value=True)
+    registry = er.async_get(hass)
+    expected = {
+        "station_Luftdruck": ("atmospheric_pressure", "hPa", 997.5),
+        "median_Naunhof_Luftdruck": ("atmospheric_pressure", "hPa", 1001.2),
+        "soil_soil_moisture": ("moisture", "%", 32.5),
+        "leaf_leaf_moisture": ("moisture", "%", 73),
+        "river_water_level": ("distance", "cm", 30.1),
+        "tank_water_depth": ("distance", "cm", 84.2),
+    }
+    ids = {
+        key: registry.async_get_or_create(
+            "sensor", DOMAIN, key, config_entry=entry,
+            suggested_object_id=f"bestehend_{index}",
+            original_device_class="pressure" if key.endswith("Luftdruck") else None,
+        ).entity_id
+        for index, key in enumerate(expected)
+    }
+
+    def check_states():
+        for key, (device_class, unit, value) in expected.items():
+            assert registry.async_get_entity_id("sensor", DOMAIN, key) == ids[key]
+            state = hass.states.get(ids[key])
+            assert state.attributes["device_class"] == device_class
+            assert state.attributes["unit_of_measurement"] == unit
+            assert float(state.state) == value
+            assert registry.async_get(ids[key]).original_device_class == device_class
+        for source in (*sources, "median_Naunhof"):
+            status_id = registry.async_get_entity_id("sensor", DOMAIN, f"{source}___device_meta")
+            status = hass.states.get(status_id)
+            assert status.state == "Online"
+            assert status.attributes["device_class"] == "enum"
+            assert set(status.attributes["options"]) == {"Online", "Offline", "Veraltet"}
+            assert registry.async_get(status_id).entity_category is EntityCategory.DIAGNOSTIC
+
+    try:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data.coordinator
+        for source, (_, values) in sources.items():
+            await coordinator.update_sensor_data(source, values)
+        await coordinator.update_sensor_data("median_Naunhof", {"Luftdruck": 1001.2})
+        await hass.async_block_till_done()
+        check_states()
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        check_states()
+    finally:
+        if entry.state is ConfigEntryState.LOADED:
+            await hass.config_entries.async_unload(entry.entry_id)
+
+
 @pytest.mark.parametrize(
     ("legacy_version", "existing_selection", "omitted_key"),
     [
@@ -143,7 +218,14 @@ async def test_migration_then_reload_preserves_selection_and_registry(
     )
 
     station_device = device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id, identifiers={(DOMAIN, station_id)}
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, station_id)}, model=station_id
+    )
+    old_median = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, median_id)}, model=median_id
+    )
+    old_median_sensor = entity_registry.async_get_or_create(
+        "sensor", DOMAIN, f"{median_id}_Temperatur",
+        config_entry=entry, device_id=old_median.id, suggested_object_id="mein_median",
     )
     old_tracker = entity_registry.async_get_or_create(
         "device_tracker", DOMAIN, f"{station_id}_location",
@@ -179,11 +261,17 @@ async def test_migration_then_reload_preserves_selection_and_registry(
         )
         assert sensor_id == old_sensor.entity_id
         assert hass.states.get(sensor_id) is not None
+        station = device_registry.async_get(station_device.id)
+        assert station is not None
+        assert station.model is None
+        assert station.entry_type is None
+        assert entity_registry.async_get(sensor_id).device_id == station.id
         assert entity_registry.async_get(old_tracker.entity_id) is None
         diag_id = entity_registry.async_get_entity_id(
             "sensor", DOMAIN, f"{station_id}___device_meta"
         )
         assert diag_id is not None
+        assert entity_registry.async_get(diag_id).device_id == station.id
         diag_state = hass.states.get(diag_id)
         assert diag_state is not None
         assert diag_state.attributes["latitude"] == 51.27
@@ -197,6 +285,14 @@ async def test_migration_then_reload_preserves_selection_and_registry(
         )
         assert median_device is not None
         assert (DOMAIN, median_id) in median_device.identifiers
+        assert median_device.id == old_median.id
+        assert median_device.model is None
+        assert median_device.entry_type is dr.DeviceEntryType.SERVICE
+        assert entity_registry.async_get_entity_id(
+            "sensor", DOMAIN, old_median_sensor.unique_id
+        ) == old_median_sensor.entity_id
+        assert hass.states.get(old_median_sensor.entity_id) is not None
+        assert entity_registry.async_get(old_median_sensor.entity_id).device_id == old_median.id
         return diag_id
 
     try:
@@ -292,6 +388,14 @@ async def test_removing_median_preserves_other_sources_after_reload(hass, mocker
         assert diagnostic is not None
         median = devices.async_get(entities.async_get(diagnostic).device_id)
         assert median is not None
+        assert median.entry_type is dr.DeviceEntryType.SERVICE
+        assert median.model is None
+        station_sensor = entities.async_get_entity_id("sensor", DOMAIN, "station_temperature")
+        assert station_sensor is not None
+        station = devices.async_get(entities.async_get(station_sensor).device_id)
+        assert station is not None
+        assert station.entry_type is None
+        assert station.model is None
         removed = er.async_entries_for_device(entities, median.id)
         assert removed
         preserved = {
