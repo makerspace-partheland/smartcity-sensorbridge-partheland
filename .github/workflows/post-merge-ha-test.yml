@@ -116,15 +116,40 @@ jobs:
             fi
           done <<< "$updates"
 
+      - name: Geänderte Dateien vor dem Home-Assistant-Test prüfen
+        id: scope
+        if: steps.previous.outputs.passed != 'true' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          merge=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA") || exit 0
+          jq -e --arg head "$HEAD_SHA" '
+            def independent:
+              . == "README.md" or
+              (startswith(".github/workflows/") and . != ".github/workflows/post-merge-ha-test.yml");
+            (.parents | length) == 2 and .parents[1].sha == $head and
+            (.files | length) > 0 and (.files | length) < 300 and all(.files[];
+              if .status == "renamed" then
+                (.filename | independent) and (.previous_filename | independent)
+              elif .status == "added" or .status == "removed" or .status == "modified" then
+                .filename | independent
+              else false end)
+          ' <<< "$merge" >/dev/null || exit 0
+          echo 'skip=true' >> "$GITHUB_OUTPUT"
+          echo 'Für Änderungen an README oder anderen GitHub-Actions-Workflows ist kein erneuter Home-Assistant-Test nötig.' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Repository auschecken
-        if: steps.previous.outputs.passed != 'true'
+        if: steps.previous.outputs.passed != 'true' && steps.scope.outputs.skip != 'true'
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.candidate-sha || github.sha }}
           persist-credentials: false
 
       - name: Offiziellen Home-Assistant-Teststand ermitteln
-        if: steps.previous.outputs.passed != 'true'
+        if: steps.previous.outputs.passed != 'true' && steps.scope.outputs.skip != 'true'
         id: test-stack
         env:
           CANDIDATE_SHA: ${{ inputs.candidate-sha }}
@@ -158,14 +183,14 @@ jobs:
           echo "requirements_file=$requirements_file" >> "$GITHUB_OUTPUT"
 
       - name: Python einrichten
-        if: steps.previous.outputs.passed != 'true'
+        if: steps.previous.outputs.passed != 'true' && steps.scope.outputs.skip != 'true'
         uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ steps.test-stack.outputs.python_version }}
           check-latest: true
 
       - name: Testabhängigkeiten installieren
-        if: steps.previous.outputs.passed != 'true'
+        if: steps.previous.outputs.passed != 'true' && steps.scope.outputs.skip != 'true'
         env:
           TESTED_HA: ${{ steps.test-stack.outputs.homeassistant_version }}
           TEST_REQUIREMENTS: ${{ steps.test-stack.outputs.requirements_file }}
@@ -178,7 +203,7 @@ jobs:
             -r "$TEST_REQUIREMENTS" "homeassistant==$TESTED_HA" "pytest-homeassistant==$TESTED_HA"
 
       - name: Laufzeitabhängigkeiten der Integration installieren
-        if: steps.previous.outputs.passed != 'true'
+        if: steps.previous.outputs.passed != 'true' && steps.scope.outputs.skip != 'true'
         env:
           TESTED_HA: ${{ steps.test-stack.outputs.homeassistant_version }}
           TEST_REQUIREMENTS: ${{ steps.test-stack.outputs.requirements_file }}
@@ -197,14 +222,14 @@ jobs:
             "homeassistant==$TESTED_HA" "pytest-homeassistant==$TESTED_HA" -- "${runtime_requirements[@]}"
 
       - name: Lint und Paketerfassung prüfen
-        if: steps.previous.outputs.passed != 'true' && github.event_name == 'pull_request'
+        if: steps.previous.outputs.passed != 'true' && steps.scope.outputs.skip != 'true' && github.event_name == 'pull_request'
         run: |
           flake8 . || echo "Lint-Warnungen gefunden (E/W werden derzeit nicht geblockt)"
           python -m mypy
           python3 -B .github/scripts/test_dependency_snapshot.py
 
       - name: HA-Kompatibilität ${{ github.sha }}
-        if: steps.previous.outputs.passed != 'true'
+        if: steps.previous.outputs.passed != 'true' && steps.scope.outputs.skip != 'true'
         id: tests
         env:
           PYTHONPATH: ${{ github.workspace }}

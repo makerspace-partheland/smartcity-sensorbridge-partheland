@@ -6,6 +6,14 @@ run-name: >-
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - '.github/workflows/post-merge-ha-test.yml'
+      - '.github/workflows/dependabot-pr-merge.yml'
+      - '.github/workflows/update-dependencies.yml'
+      - '.github/workflows/weekly-deps-auto-merge.yml'
+      - '.github/workflows/security-detection.yml'
+      - '.github/workflows/setup-labels.yml'
   workflow_dispatch:
     inputs:
       weekly-pr:
