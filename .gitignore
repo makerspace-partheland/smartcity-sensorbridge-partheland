@@ -50,6 +50,7 @@ coverage.xml
 docs/
 *.md
 !README.md
+!/AGENTS.md
 
 # IDE and editor files
 .vscode/

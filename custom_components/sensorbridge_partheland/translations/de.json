@@ -1,4 +1,39 @@
 {
+  "exceptions": {
+    "invalid_local_configuration": {
+      "message": "Die lokale SensorBridge-Konfiguration ist ungültig."
+    },
+    "pending_runtime_cleanup": {
+      "message": "Ein fehlgeschlagener SensorBridge-Start konnte noch nicht vollständig beendet werden."
+    },
+    "previous_runtime_cleanup": {
+      "message": "Die bisherige SensorBridge-Instanz konnte nicht beendet werden."
+    },
+    "startup_retry": {
+      "message": "SensorBridge konnte keine Daten von den ausgewählten Quellen empfangen. Prüfe die Netzwerkverbindung und die Erreichbarkeit der Quellen."
+    },
+    "translation_entry_not_loaded": {
+      "message": "Für die Übersetzungsdiagnose muss ein SensorBridge-Eintrag geladen sein."
+    },
+    "translation_lookup_failed": {
+      "message": "Die Übersetzungen konnten nicht geladen werden: {reason}"
+    },
+    "no_registered_sensors": {
+      "message": "Für die Prüfung muss mindestens ein SensorBridge-Sensor registriert sein."
+    },
+    "missing_sensor_translations": {
+      "message": "Für folgende Sensoren fehlt in der Sprache {language} ein übersetzter Name: {entities}"
+    },
+    "translation_file_failed": {
+      "message": "Die mitgelieferte deutsche Übersetzungsdatei konnte nicht gelesen oder ausgewertet werden: {reason}"
+    }
+  },
+  "issues": {
+    "legacy_trackers_removed": {
+      "title": "SensorBridge hat alte Standort-Tracker entfernt",
+      "description": "Prüfe deine Automatisierungen für Zonen und Anwesenheit. Wenn sie einen entfernten SensorBridge-Tracker verwenden, passe den Auslöser oder die Bedingung an. Die Koordinaten der Messstationen stehen in den Attributen ihres Gerätestatus."
+    }
+  },
   "config": {
     "step": {
       "user": {
@@ -8,22 +43,46 @@
           "all_devices": "Alle Messquellen anzeigen"
         }
       },
+      "reconfigure": {
+        "title": "Messquellen auswählen",
+        "menu_options": {
+          "search": "Messquelle suchen",
+          "all_devices": "Alle Messquellen anzeigen"
+        }
+      },
+      "catalog_unavailable": {
+        "title": "Messstellenkatalog nicht erreichbar",
+        "menu_options": {
+          "retry_catalog": "Katalog erneut laden",
+          "all_devices": "Verfügbare Messquellen anzeigen"
+        }
+      },
       "search": {
         "title": "Messquelle suchen",
         "description": "Suche nach Ort, Name, ID oder Typ. Aktuell ausgewählt: {selected_count}.",
         "data": {
           "search_term": "Suchbegriff"
+        },
+        "data_description": {
+          "search_term": "Ein Teil des Namens oder der ID genügt."
         }
       },
       "device_selection": {
         "title": "Messquellen auswählen",
-        "description": "{result_count} Messquellen · {selected_count} ausgewählt. Auswahl außerhalb dieser Liste bleibt erhalten.",
+        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Die Auswahllisten lassen sich durchsuchen.",
         "data": {
           "stations": "senseBox",
           "water_level": "Wasserstand",
           "temperature_moisture": "Temperatur und Feuchte",
           "other": "Weitere Messquellen",
           "selected_median_entities": "Mediane"
+        },
+        "data_description": {
+          "stations": "Wähle senseBox:home-Stationen für die Umweltmesswerte einzelner Standorte.",
+          "water_level": "Wähle Messstellen für Wasserstand oder Wassertiefe.",
+          "temperature_moisture": "Wähle Temperaturmessstellen sowie Boden- und Blattsensoren.",
+          "other": "Hier stehen Messquellen ohne passende Gerätegruppe, etwa bereits ausgewählte Quellen mit unbekanntem Typ.",
+          "selected_median_entities": "Jeder Median fasst Messwerte für einen Ort oder das gesamte Partheland zusammen."
         }
       },
       "selection_menu": {
@@ -54,12 +113,15 @@
     },
     "error": {
       "cannot_connect": "Der Messquellenkatalog konnte nicht geladen werden",
+      "mqtt_connection_failed": "Die Verbindung zum MQTT-Broker konnte nicht geprüft werden. Prüfe, ob Home Assistant den Broker erreichen kann, und versuche es erneut.",
+      "mqtt_subscription_failed": "Nicht alle ausgewählten Messquellen konnten über MQTT abonniert werden. Prüfe deine Auswahl und versuche es erneut.",
       "keine_treffer": "Keine passenden Messquellen gefunden",
       "unknown": "Unerwarteter Fehler",
       "mindestens_eine_auswahl": "Bitte wähle mindestens eine Messquelle",
       "validierungsfehler": "Fehler bei der Konfigurationsvalidierung"
     },
     "abort": {
+      "reconfigure_successful": "Die Auswahl der Messquellen wurde gespeichert.",
       "already_configured": "Integration ist bereits konfiguriert",
       "no_devices_available": "Keine Messquellen verfügbar",
       "single_instance_allowed": "Es ist nur eine Instanz der Integration erlaubt. Nutze 'Konfigurieren', um weitere Messquellen hinzuzufügen."
@@ -80,17 +142,36 @@
         "description": "Suche nach Ort, Name, ID oder Typ. Aktuell ausgewählt: {selected_count}.",
         "data": {
           "search_term": "Suchbegriff"
+        },
+        "data_description": {
+          "search_term": "Ein Teil des Namens oder der ID genügt."
         }
       },
       "device_selection": {
         "title": "Messquellen auswählen",
-        "description": "{result_count} Messquellen · {selected_count} ausgewählt. Auswahl außerhalb dieser Liste bleibt erhalten.",
+        "description": "Du kannst mehrere der {result_count} Messquellen wählen. Die Auswahllisten lassen sich durchsuchen.",
+        "submit": "Speichern",
         "data": {
           "stations": "senseBox",
           "water_level": "Wasserstand",
           "temperature_moisture": "Temperatur und Feuchte",
           "other": "Weitere Messquellen",
-          "selected_median_entities": "Mediane"
+          "selected_median_entities": "Mediane",
+          "include_dwd_pollen": "Pollenflug (DWD, Tiefland Sachsen)",
+          "include_dwd_precipitation_brandis": "Niederschlag (DWD, Brandis)",
+          "include_dwd_precipitation_belgershain": "Niederschlag (DWD, Belgershain)",
+          "include_geobox_brandis": "Agrarwetter (GeoBox, Brandis)"
+        },
+        "data_description": {
+          "stations": "Wähle senseBox:home-Stationen für die Umweltmesswerte einzelner Standorte.",
+          "water_level": "Wähle Messstellen für Wasserstand oder Wassertiefe.",
+          "temperature_moisture": "Wähle Temperaturmessstellen sowie Boden- und Blattsensoren.",
+          "other": "Hier stehen Messquellen ohne passende Gerätegruppe, etwa bereits ausgewählte Quellen mit unbekanntem Typ.",
+          "selected_median_entities": "Jeder Median fasst Messwerte für einen Ort oder das gesamte Partheland zusammen.",
+          "include_dwd_pollen": "Gefahrenindex für acht Pollenarten, heute, morgen und übermorgen.",
+          "include_dwd_precipitation_brandis": "Niederschlag der letzten Stunde und des heutigen Tages.",
+          "include_dwd_precipitation_belgershain": "Niederschlag der letzten Stunde und des heutigen Tages.",
+          "include_geobox_brandis": "Lufttemperatur, Luftfeuchte, Niederschlag, Globalstrahlung und Windgeschwindigkeit."
         }
       },
       "selection_menu": {
@@ -127,46 +208,6 @@
     }
   },
   "entity": {
-    "device_tracker": {
-      "location": {
-        "name": "Standort",
-        "state_attributes": {
-          "measurement_source_id": {
-            "name": "Messquellen-ID"
-          },
-          "api_id": {
-            "name": "API-ID"
-          },
-          "api_type": {
-            "name": "API-Typ"
-          },
-          "device_type": {
-            "name": "Messquellentyp"
-          },
-          "status": {
-            "name": "Datenstatus"
-          },
-          "last_seen": {
-            "name": "Zuletzt gesehen"
-          },
-          "operational_status": {
-            "name": "Betriebsstatus"
-          },
-          "active": {
-            "name": "Aktiv"
-          },
-          "location_type": {
-            "name": "Standorttyp"
-          },
-          "makerspace_url": {
-            "name": "Makerspace-Dashboard"
-          },
-          "open_sense_map_url": {
-            "name": "openSenseMap"
-          }
-        }
-      }
-    },
     "sensor": {
       "legacy_device_meta": {
         "name": "Gerätestatus",
@@ -197,6 +238,39 @@
           },
           "last_seen": {
             "name": "Zuletzt gesehen"
+          },
+          "api_id": {
+            "name": "API-ID"
+          },
+          "api_type": {
+            "name": "API-Typ"
+          },
+          "status": {
+            "name": "Datenstatus"
+          },
+          "catalog_last_seen": {
+            "name": "Letzte Meldung im Katalog"
+          },
+          "operational_status": {
+            "name": "Betriebsstatus"
+          },
+          "active": {
+            "name": "Aktiv"
+          },
+          "location_type": {
+            "name": "Standorttyp"
+          },
+          "makerspace_url": {
+            "name": "Makerspace-Dashboard"
+          },
+          "open_sense_map_url": {
+            "name": "openSenseMap"
+          },
+          "latitude": {
+            "name": "Breitengrad"
+          },
+          "longitude": {
+            "name": "Längengrad"
           }
         }
       },
@@ -308,6 +382,9 @@
       "water_temperature": {
         "name": "Wassertemperatur"
       },
+      "water_depth": {
+        "name": "Wassertiefe"
+      },
       "air_temperature": {
         "name": "Lufttemperatur"
       },
@@ -341,21 +418,11 @@
           "high": "hoch"
         },
         "state_attributes": {
-          "level_raw": {
-            "name": "DWD-Stufe heute"
-          },
-          "tomorrow": {
-            "name": "DWD-Stufe morgen"
-          },
-          "day_after_tomorrow": {
-            "name": "DWD-Stufe übermorgen"
-          },
-          "last_update": {
-            "name": "Stand der Vorhersage"
-          },
-          "next_update": {
-            "name": "Nächste Vorhersage"
-          }
+          "level_raw": {"name": "DWD-Stufe heute"},
+          "tomorrow": {"name": "DWD-Stufe morgen"},
+          "day_after_tomorrow": {"name": "DWD-Stufe übermorgen"},
+          "last_update": {"name": "Stand der Vorhersage"},
+          "next_update": {"name": "Nächste Vorhersage"}
         }
       },
       "pollen_alder": {

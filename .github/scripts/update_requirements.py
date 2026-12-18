@@ -52,6 +52,7 @@ MIN_RELEASE_AGE_DAYS = 7
 
 
 PYTEST_HA_PACKAGE = "pytest-homeassistant"
+PAHO_PACKAGE = "paho-mqtt"
 HOME_ASSISTANT_TEST_PACKAGES = ("homeassistant", PYTEST_HA_PACKAGE)
 PYTEST_HA_DEPENDENT_PACKAGES: set[str] = set()
 
@@ -145,14 +146,18 @@ def fetch_package_info(package: str, version: str) -> dict:
         return json.load(resp)["info"]
 
 
-def write_test_stack_uv_config(path: Path, version: str) -> None:
-    """Keep the cooldown for dependencies outside the pinned HA test stack."""
+def fetch_homeassistant_constraints(version: str) -> str:
     constraints_url = (
         "https://raw.githubusercontent.com/home-assistant/core/"
         f"{version}/homeassistant/package_constraints.txt"
     )
     with urllib.request.urlopen(constraints_url, timeout=20) as response:
-        constraints = response.read().decode("utf-8")
+        return response.read().decode("utf-8")
+
+
+def write_test_stack_uv_config(path: Path, version: str) -> None:
+    """Keep the cooldown for dependencies outside the pinned HA test stack."""
+    constraints = fetch_homeassistant_constraints(version)
     path.with_suffix(".constraints.txt").write_text(constraints, encoding="utf-8")
 
     requirements = constraints.splitlines()
@@ -174,6 +179,29 @@ def write_test_stack_uv_config(path: Path, version: str) -> None:
     lines = [f'exclude-newer = "{MIN_RELEASE_AGE_DAYS} days"', "", "[exclude-newer-package]"]
     lines.extend(f'{json.dumps(package)} = false' for package in sorted(packages))
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def homeassistant_paho_version(versions: set[str]) -> str:
+    """Find the exact Paho version shared by the Home Assistant releases."""
+    pins: dict[str, str] = {}
+    for version in sorted(versions):
+        matching = [
+            req
+            for line in fetch_homeassistant_constraints(version).splitlines()
+            if (req := parse_requirement_line(line)) and req.package.lower() == PAHO_PACKAGE
+        ]
+        if (
+            len(matching) != 1
+            or matching[0].operator != "=="
+            or matching[0].marker is not None
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+(?:\.post[0-9]+)?", matching[0].version)
+        ):
+            raise SystemExit(f"Home Assistant {version} gibt keine eindeutige Paho-Version vor.")
+        pins[version] = matching[0].version
+    if len(set(pins.values())) != 1:
+        detail = ", ".join(f"{ha}: {paho}" for ha, paho in pins.items())
+        raise SystemExit(f"Die Home-Assistant-Stände verwenden unterschiedliche Paho-Versionen ({detail}).")
+    return next(iter(pins.values()))
 
 
 def fetch_pytest_ha_requirements(version: str) -> Dict[str, str]:
@@ -333,10 +361,16 @@ def process_requirements_file(
                 updated_lines.append(line)
             continue
 
-        if base_pkg in PYTEST_HA_DEPENDENT_PACKAGES and base_pkg in pytest_ha_reqs:
+        if base_pkg == PAHO_PACKAGE or (
+            base_pkg in PYTEST_HA_DEPENDENT_PACKAGES and base_pkg in pytest_ha_reqs
+        ):
             target_version = pytest_ha_reqs[base_pkg]
 
             if target_version == req.version:
+                updated_lines.append(line)
+            elif base_pkg == PAHO_PACKAGE and update_type(req.version, target_version) not in (
+                "patch", "minor"
+            ):
                 updated_lines.append(line)
             elif numeric_tuple(target_version) >= numeric_tuple(req.version):
                 if not release_is_eligible(base_pkg, target_version):
@@ -520,7 +554,11 @@ def process_manifest(path: str, changes: List[str], test_requirements: Dict[str,
         op = m.group("op")
         ver = m.group("version")
 
-        latest = test_requirements.get(package.lower()) or fetch_latest_version(package)
+        paho = package.lower() == PAHO_PACKAGE
+        if paho:
+            latest = test_requirements[PAHO_PACKAGE]
+        else:
+            latest = test_requirements.get(package.lower()) or fetch_latest_version(package)
         if not latest:
             new_reqs.append(entry)
             continue
@@ -575,6 +613,13 @@ def main(tested_homeassistant_version: Optional[str] = None) -> int:
         if marketplace_minimum:
             ha_versions.add(marketplace_minimum)
     python_versions = {version: minimum_python_version(version) for version in sorted(ha_versions)}
+
+    paho_version = homeassistant_paho_version(
+        {pytest_ha_version, marketplace_minimum} if marketplace_minimum else {pytest_ha_version}
+    )
+    if pytest_ha_reqs.get(PAHO_PACKAGE, paho_version) != paho_version:
+        raise SystemExit("pytest-homeassistant verwendet eine andere Paho-Version als Home Assistant.")
+    pytest_ha_reqs[PAHO_PACKAGE] = paho_version
 
     for path in REQ_FILES:
         process_requirements_file(path, changes, pytest_ha_reqs, pytest_ha_version)

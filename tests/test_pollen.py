@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from aiohttp import ClientError
+from freezegun import freeze_time
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry
@@ -17,9 +20,10 @@ from custom_components.sensorbridge_partheland.const import (
     DOMAIN,
     DWD_POLLEN_DEVICE_ID,
     DWD_POLLEN_SOURCE,
+    DWD_POLLEN_URL,
 )
+from custom_components.sensorbridge_partheland.coordinator import DwdPollenCoordinator
 from custom_components.sensorbridge_partheland.pollen import (
-    DwdPollenCoordinator,
     PollenDataError,
     create_pollen_entities,
     parse_dwd_pollen,
@@ -76,7 +80,7 @@ def test_parse_dwd_pollen_maps_all_levels_and_forecast_periods():
     assert len(parsed["species"]) == 8
 
 
-def test_parse_dwd_pollen_rejects_missing_region_unknown_level_and_stale_data():
+def test_parse_dwd_pollen_rejects_missing_region_and_stale_data():
     missing = _payload()
     missing["content"][0]["partregion_id"] = 82
     with pytest.raises(PollenDataError, match="Teilregion"):
@@ -86,12 +90,22 @@ def test_parse_dwd_pollen_rejects_missing_region_unknown_level_and_stale_data():
         )
 
     unknown = _payload()
-    unknown["content"][0]["Pollen"]["Birke"]["today"] = "4"
-    with pytest.raises(PollenDataError, match="Unbekannter"):
-        parse_dwd_pollen(
-            unknown,
-            now=datetime(2026, 7, 23, 12, tzinfo=UTC),
-        )
+    unknown["content"][0]["Pollen"]["Birke"]["today"] = []
+    unknown["content"][0]["Pollen"].pop("Ambrosia")
+    parsed = parse_dwd_pollen(
+        unknown,
+        now=datetime(2026, 7, 23, 12, tzinfo=UTC),
+    )
+    assert parsed["species"]["birch"]["today"] is None
+    assert parsed["species"]["birch"]["tomorrow"] == "low"
+    assert parsed["species"]["ragweed"] == {
+        "today": None,
+        "today_raw": None,
+        "tomorrow": None,
+        "tomorrow_raw": None,
+        "dayafter_to": None,
+        "dayafter_to_raw": None,
+    }
 
     with pytest.raises(PollenDataError, match="veraltet"):
         parse_dwd_pollen(
@@ -100,18 +114,83 @@ def test_parse_dwd_pollen_rejects_missing_region_unknown_level_and_stale_data():
         )
 
 
-async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass):
+@pytest.mark.parametrize("field", ["last_update", "next_update"])
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (None, "DWD-Aktualisierungszeit fehlt"),
+        ("23.07.2026 11:00", "Ungültige DWD-Aktualisierungszeit"),
+    ],
+)
+def test_pollen_rejects_missing_or_malformed_update_times(field, value, message):
+    payload = _payload()
+    if value is None:
+        del payload[field]
+    else:
+        payload[field] = value
+
+    with pytest.raises(PollenDataError, match=message):
+        parse_dwd_pollen(payload, now=datetime(2026, 7, 23, 12, tzinfo=UTC))
+
+
+def test_pollen_requires_reference_time_with_timezone():
+    with pytest.raises(PollenDataError, match="Aktuelle Zeit benötigt eine Zeitzone"):
+        parse_dwd_pollen(_payload(), now=datetime(2026, 7, 23, 12))
+
+
+@pytest.mark.parametrize(
+    "species",
+    [[], {}, {"hazel": "ungültig"}],
+    ids=["invalid-species", "missing-forecast", "invalid-forecast"],
+)
+async def test_pollen_sensor_clears_previous_value_and_attributes_for_invalid_forecast(hass, species):
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     coordinator = DwdPollenCoordinator(hass, entry)
-    coordinator.async_set_updated_data(
-        parse_dwd_pollen(
-            _payload(),
-            now=datetime(2026, 7, 23, 12, tzinfo=UTC),
-        )
-    )
+    hazel = create_pollen_entities(coordinator)[0]
+    forecast = parse_dwd_pollen(_payload(), now=datetime(2026, 7, 23, 12, tzinfo=UTC))
+    coordinator.async_set_updated_data(forecast)
+    assert hazel.native_value == "none"
+    assert hazel.extra_state_attributes["level_raw"] == "0"
 
+    coordinator.async_set_updated_data({**forecast, "species": species})
+
+    assert hazel.available
+    assert hazel.native_value is None
+    assert hazel.extra_state_attributes == {}
+
+
+async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass, mocker):
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.json = AsyncMock(side_effect=[_payload(), {"content": None}, _payload()])
+    session = Mock()
+    session.get.return_value = response
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.coordinator.async_get_clientsession",
+        return_value=session,
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    coordinator = DwdPollenCoordinator(hass, entry)
     entities = create_pollen_entities(coordinator)
+    hazel = entities[0]
+    assert coordinator.update_interval == timedelta(hours=1)
+    assert hazel.native_value is None
+    assert hazel.extra_state_attributes == {}
+
+    with freeze_time("2026-07-23T12:00:00+00:00", real_asyncio=True):
+        await coordinator.async_refresh()
+        assert hazel.available is True
+        assert hazel.native_value == "none"
+
+        await coordinator.async_refresh()
+        assert hazel.available is False
+
+        await coordinator.async_refresh()
+        assert hazel.available is True
+
+    assert session.get.call_args.args == (DWD_POLLEN_URL,)
 
     assert [entity.unique_id for entity in entities] == [
         "dwd_pollen:81:hazel",
@@ -123,7 +202,6 @@ async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass
         "dwd_pollen:81:mugwort",
         "dwd_pollen:81:ragweed",
     ]
-    hazel = entities[0]
     assert hazel.native_value == "none"
     assert hazel.device_info.identifiers == {(DOMAIN, DWD_POLLEN_DEVICE_ID)}
     assert hazel.device_info.manufacturer == "Deutscher Wetterdienst"
@@ -134,6 +212,82 @@ async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass
         "last_update": "2026-07-23T11:00:00+02:00",
         "next_update": "2026-07-24T11:00:00+02:00",
     }
+
+
+async def test_pollen_logs_one_unreachable_transition_and_recovery(hass, mocker, caplog):
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.json = AsyncMock(return_value=_payload())
+    session = Mock()
+    session.get.side_effect = [
+        response,
+        ClientError("DWD nicht erreichbar"),
+        ClientError("DWD nicht erreichbar"),
+        response,
+        response,
+    ]
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.coordinator."
+        "async_get_clientsession",
+        return_value=session,
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    coordinator = DwdPollenCoordinator(hass, entry)
+    listener = Mock()
+    unsubscribe = coordinator.async_add_listener(listener)
+
+    with freeze_time("2026-07-23T12:00:00+00:00", real_asyncio=True), caplog.at_level(
+        logging.INFO, logger=coordinator.logger.name
+    ):
+        await coordinator.async_refresh()
+        initial_data = coordinator.data
+        listener.reset_mock()
+        for _ in range(2):
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success is False
+        for _ in range(2):
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success is True
+    unsubscribe()
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == coordinator.logger.name and record.levelno >= logging.INFO
+    ]
+    assert [record.getMessage() for record in records] == [
+        "DWD Pollenflug Tiefland Sachsen ist nicht erreichbar: DWD nicht erreichbar",
+        "DWD Pollenflug Tiefland Sachsen ist wieder erreichbar",
+    ]
+    assert coordinator.data == initial_data
+    assert listener.call_count == 2
+
+
+async def test_pollen_data_error_is_not_logged_as_unreachable(hass, mocker, caplog):
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.json = AsyncMock(return_value={"content": None})
+
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.coordinator."
+        "async_get_clientsession",
+        return_value=SimpleNamespace(get=lambda *args, **kwargs: response),
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    coordinator = DwdPollenCoordinator(hass, entry)
+
+    with caplog.at_level(logging.INFO, logger=coordinator.logger.name):
+        await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is False
+    assert any(
+        "DWD-Pollenflug enthält ungültige Daten" in record.getMessage()
+        for record in caplog.records
+        if record.name == coordinator.logger.name
+    )
+    assert not any("nicht erreichbar" in record.getMessage() for record in caplog.records)
 
 
 async def test_removing_pollen_device_disables_and_stops_source(hass):
@@ -165,7 +319,7 @@ async def test_removing_pollen_device_disables_and_stops_source(hass):
 
     assert await async_remove_config_entry_device(hass, entry, device) is True
 
-    assert entry.data[CONF_INCLUDE_DWD_POLLEN] is False
+    assert entry.options[CONF_INCLUDE_DWD_POLLEN] is False
     coordinator.async_shutdown.assert_awaited_once_with()
     assert (
         DWD_POLLEN_SOURCE not in entry.runtime_data.supplemental_coordinators
@@ -197,7 +351,7 @@ async def test_failed_pollen_shutdown_keeps_runtime_reference(hass):
 
     assert await async_remove_config_entry_device(hass, entry, device) is False
 
-    assert entry.data[CONF_INCLUDE_DWD_POLLEN] is False
+    assert entry.options[CONF_INCLUDE_DWD_POLLEN] is False
     assert (
         entry.runtime_data.supplemental_coordinators[DWD_POLLEN_SOURCE]
         is coordinator

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+from uuid import uuid4
 
-import voluptuous as vol
+import probatio
 from homeassistant import config_entries
-from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.selector import (
     BooleanSelector,
     SelectOptionDict,
@@ -36,11 +37,19 @@ from .const import (
     ERROR_NO_SELECTION,
     NAME,
 )
+from .coordinator import async_selected_topics
+from .mqtt_service import MQTTConnectionError, MQTTService, MQTTSubscriptionError
+from .runtime import entry_settings
+
+_LOGGER = logging.getLogger(__name__)
+_ERROR_MQTT_CONNECTION = "mqtt_connection_failed"
+_ERROR_MQTT_SUBSCRIPTION = "mqtt_subscription_failed"
 
 _CONF_STATIONS = "stations"
 _CONF_WATER_LEVEL = "water_level"
 _CONF_TEMPERATURE_MOISTURE = "temperature_moisture"
 _CONF_OTHER = "other"
+
 
 _DEVICE_FIELDS = {
     _CONF_STATIONS: {"senseBox"},
@@ -49,11 +58,16 @@ _DEVICE_FIELDS = {
 }
 
 
-class _AccumulatingSelectionFlow:
+async def _async_ignore_probe_message(_topic: str, _payload: Any) -> None:
+    """Die Verbindungsprüfung benötigt keine Messwerte."""
+
+
+class _AccumulatingSelectionFlow(config_entries.ConfigEntryBaseFlow):
     """Gemeinsamer, kumulierender Auswahlablauf."""
 
     config_service: ConfigService | None
-    _start_step_id: str
+    _is_options_flow = False
+
 
     def _init_selection_state(
         self,
@@ -74,11 +88,27 @@ class _AccumulatingSelectionFlow:
             include_dwd_precipitation_belgershain
         )
         self.include_geobox_brandis = include_geobox_brandis
-        self.extras_changed = False
         self.visible_devices: set[str] = set()
         self.visible_medians: set[str] = set()
         self.sensor_singular_text = "Sensor"
         self.sensor_plural_text = "Sensoren"
+
+    async def _async_initialize_config_service(self) -> None:
+        if self.config_service is None:
+            self.config_service = ConfigService(self.hass)
+
+    def _init_existing_selection(self, entry: config_entries.ConfigEntry) -> list[str]:
+        settings = entry_settings(entry)
+        current_devices = list(settings.get(CONF_SELECTED_DEVICES, []))
+        self._init_selection_state(
+            current_devices,
+            list(settings.get(CONF_SELECTED_MEDIAN_ENTITIES, [])),
+            bool(settings.get(CONF_INCLUDE_DWD_POLLEN, False)),
+            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False)),
+            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False)),
+            bool(settings.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)),
+        )
+        return current_devices
 
     async def _load_devices(self, existing_ids: list[str] | None = None) -> None:
         assert self.config_service is not None
@@ -130,7 +160,7 @@ class _AccumulatingSelectionFlow:
 
     async def async_step_search(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if user_input is None:
             return self._show_search_form()
 
@@ -155,7 +185,7 @@ class _AccumulatingSelectionFlow:
 
     async def async_step_all_devices(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         return self._show_device_selection_form(
             set(self.devices),
             set(self.median_entities),
@@ -163,13 +193,17 @@ class _AccumulatingSelectionFlow:
 
     async def async_step_device_selection(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if user_input is None:
             return self._show_device_selection_form(
                 self.visible_devices,
                 self.visible_medians,
             )
 
+        self._apply_selection(user_input)
+        return self._show_selection_menu()
+
+    def _apply_selection(self, user_input: dict[str, Any]) -> None:
         for field, device_types in _DEVICE_FIELDS.items():
             visible = {
                 device_id
@@ -199,16 +233,30 @@ class _AccumulatingSelectionFlow:
         )
         self.selected_medians.difference_update(self.visible_medians)
         self.selected_medians.update(selected_medians)
-        return self._show_selection_menu()
+        if self._is_options_flow:
+            self.include_dwd_pollen = bool(
+                user_input.get(CONF_INCLUDE_DWD_POLLEN, False)
+            )
+            self.include_dwd_precipitation_brandis = bool(
+                user_input.get(CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False)
+            )
+            self.include_dwd_precipitation_belgershain = bool(
+                user_input.get(
+                    CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False
+                )
+            )
+            self.include_geobox_brandis = bool(
+                user_input.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)
+            )
 
     async def async_step_selection_menu(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         return self._show_selection_menu()
 
     async def async_step_extras(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if user_input is not None:
             self.include_dwd_pollen = bool(
                 user_input.get(CONF_INCLUDE_DWD_POLLEN, False)
@@ -222,26 +270,25 @@ class _AccumulatingSelectionFlow:
             self.include_geobox_brandis = bool(
                 user_input.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)
             )
-            self.extras_changed = True
             return self._show_selection_menu()
 
         return self.async_show_form(
             step_id="extras",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_DWD_POLLEN,
                         default=self.include_dwd_pollen,
                     ): BooleanSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS,
                         default=self.include_dwd_precipitation_brandis,
                     ): BooleanSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN,
                         default=self.include_dwd_precipitation_belgershain,
                     ): BooleanSelector(),
-                    vol.Required(
+                    probatio.Required(
                         CONF_INCLUDE_GEOBOX_BRANDIS,
                         default=self.include_geobox_brandis,
                     ): BooleanSelector(),
@@ -249,16 +296,13 @@ class _AccumulatingSelectionFlow:
             ),
         )
 
-    def _show_start_menu(self) -> FlowResult:
-        menu_options = ["search", "all_devices"]
-        if self._start_step_id == "init":
-            menu_options.append("extras")
+    def _show_start_menu(self, step_id: str) -> config_entries.ConfigFlowResult:
         return self.async_show_menu(
-            step_id=self._start_step_id,
-            menu_options=menu_options,
+            step_id=step_id,
+            menu_options=["search", "all_devices"],
         )
 
-    def _show_selection_menu(self) -> FlowResult:
+    def _show_selection_menu(self) -> config_entries.ConfigFlowResult:
         return self.async_show_menu(
             step_id="selection_menu",
             menu_options=["search", "all_devices", "extras", "finish"],
@@ -278,10 +322,14 @@ class _AccumulatingSelectionFlow:
             },
         )
 
-    def _show_search_form(self, errors: dict[str, str] | None = None) -> FlowResult:
+    def _show_search_form(
+        self, errors: dict[str, str] | None = None
+    ) -> config_entries.ConfigFlowResult:
         return self.async_show_form(
             step_id="search",
-            data_schema=vol.Schema({vol.Required(CONF_SEARCH_TERM): TextSelector()}),
+            data_schema=probatio.Schema(
+                {probatio.Required(CONF_SEARCH_TERM): TextSelector()}
+            ),
             errors=errors,
             description_placeholders={
                 "selected_count": str(
@@ -295,10 +343,10 @@ class _AccumulatingSelectionFlow:
         visible_devices: set[str],
         visible_medians: set[str],
         errors: dict[str, str] | None = None,
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         self.visible_devices = set(visible_devices)
         self.visible_medians = set(visible_medians)
-        fields: dict[Any, SelectSelector] = {}
+        fields: dict[Any, Any] = {}
 
         for field, device_types in _DEVICE_FIELDS.items():
             options = {
@@ -308,7 +356,7 @@ class _AccumulatingSelectionFlow:
             }
             if options:
                 fields[
-                    vol.Optional(
+                    probatio.Optional(
                         field,
                         default=sorted(self.selected_devices & set(options)),
                     )
@@ -328,7 +376,7 @@ class _AccumulatingSelectionFlow:
         }
         if other_options:
             fields[
-                vol.Optional(
+                probatio.Optional(
                     _CONF_OTHER,
                     default=sorted(self.selected_devices & set(other_options)),
                 )
@@ -344,7 +392,7 @@ class _AccumulatingSelectionFlow:
                 for entity_id in self.visible_medians
             }
             fields[
-                vol.Optional(
+                probatio.Optional(
                     CONF_SELECTED_MEDIAN_ENTITIES,
                     default=sorted(self.selected_medians & self.visible_medians),
                 )
@@ -354,19 +402,65 @@ class _AccumulatingSelectionFlow:
                 self.sensor_plural_text,
             )
 
+        if self._is_options_flow:
+            fields.update(
+                {
+                    probatio.Required(
+                        CONF_INCLUDE_DWD_POLLEN,
+                        default=self.include_dwd_pollen,
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS,
+                        default=self.include_dwd_precipitation_brandis,
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN,
+                        default=self.include_dwd_precipitation_belgershain,
+                    ): BooleanSelector(),
+                    probatio.Required(
+                        CONF_INCLUDE_GEOBOX_BRANDIS,
+                        default=self.include_geobox_brandis,
+                    ): BooleanSelector(),
+                }
+            )
+
         return self.async_show_form(
             step_id="device_selection",
-            data_schema=vol.Schema(fields),
+            data_schema=probatio.Schema(fields),
             errors=errors,
+            last_step=self._is_options_flow,
             description_placeholders={
                 "result_count": str(
                     len(self.visible_devices) + len(self.visible_medians)
                 ),
-                "selected_count": str(
-                    len(self.selected_devices) + len(self.selected_medians)
-                ),
             },
         )
+
+    def _selection_options(self, selected_devices: list[str]) -> dict[str, Any]:
+        """Gib die vom Nutzer gewählte Konfiguration zurück."""
+        return {
+            CONF_SELECTED_DEVICES: selected_devices,
+            CONF_SELECTED_MEDIAN_ENTITIES: sorted(self.selected_medians),
+            CONF_INCLUDE_DWD_POLLEN: self.include_dwd_pollen,
+            CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS: (
+                self.include_dwd_precipitation_brandis
+            ),
+            CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN: (
+                self.include_dwd_precipitation_belgershain
+            ),
+            CONF_INCLUDE_GEOBOX_BRANDIS: self.include_geobox_brandis,
+        }
+
+    def _updated_entry_settings(
+        self,
+        entry: config_entries.ConfigEntry,
+        metadata: dict[str, dict[str, Any]],
+        selected_devices: list[str],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        selection = self._selection_options(selected_devices)
+        data = {key: value for key, value in entry.data.items() if key not in selection}
+        data[CONF_DEVICE_METADATA] = metadata
+        return data, {**entry.options, **selection}
 
 
 class ConfigFlow(
@@ -377,7 +471,6 @@ class ConfigFlow(
     """Konfiguriert SensorBridge Partheland."""
 
     VERSION = CONFIG_ENTRY_VERSION
-    _start_step_id = "user"
 
     def __init__(self) -> None:
         self.config_service: ConfigService | None = None
@@ -385,7 +478,7 @@ class ConfigFlow(
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if self._async_current_entries():
             return self.async_abort(reason=ABORT_ALREADY_CONFIGURED)
 
@@ -393,21 +486,56 @@ class ConfigFlow(
         if not self.config_service or not await self.config_service.validate_config():
             return self.async_abort(reason=ABORT_NO_DEVICES)
 
-        try:
-            await self._load_devices()
-        except DeviceCatalogError:
-            await self._load_medians()
-            return self._show_device_selection_form(
-                set(),
-                set(self.median_entities),
-                errors={"base": ERROR_CANNOT_CONNECT},
-            )
+        return await self._async_open_catalog(retry=False)
 
-        return self._show_start_menu()
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        if self.config_service is not None:
+            return self._show_start_menu(config_entries.SOURCE_RECONFIGURE)
+
+        entry = self._get_reconfigure_entry()
+        self._init_existing_selection(entry)
+        await self._async_initialize_config_service()
+        assert self.config_service is not None
+        self.config_service.register_entry_data(dict(entry.data))
+        return await self._async_open_catalog(retry=False)
+
+    async def async_step_retry_catalog(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        return await self._async_open_catalog(retry=True)
+
+    async def _async_open_catalog(
+        self, *, retry: bool
+    ) -> config_entries.ConfigFlowResult:
+        assert self.config_service is not None
+        try:
+            if retry:
+                await self.config_service.async_get_catalog(force_refresh=True)
+            await self._load_devices(sorted(self.selected_devices))
+        except DeviceCatalogError:
+            await self._load_existing_devices(sorted(self.selected_devices))
+            return await self.async_step_catalog_unavailable()
+
+        step_id = (
+            config_entries.SOURCE_RECONFIGURE
+            if self.source == config_entries.SOURCE_RECONFIGURE
+            else config_entries.SOURCE_USER
+        )
+        return self._show_start_menu(step_id)
+
+    async def async_step_catalog_unavailable(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        choices = ["retry_catalog"]
+        if self.devices or self.median_entities:
+            choices.append("all_devices")
+        return self.async_show_menu(step_id="catalog_unavailable", menu_options=choices)
 
     async def async_step_finish(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if not self.selected_devices and not self.selected_medians:
             return self._show_device_selection_form(
                 set(self.devices),
@@ -425,26 +553,49 @@ class ConfigFlow(
                 set(self.median_entities),
                 errors={"base": ERROR_CANNOT_CONNECT},
             )
+        if error := await self._async_check_mqtt(selected_devices):
+            return self._show_device_selection_form(
+                set(self.devices), set(self.median_entities), errors={"base": error}
+            )
+        if self.source == config_entries.SOURCE_RECONFIGURE:
+            entry = self._get_reconfigure_entry()
+            data, options = self._updated_entry_settings(entry, metadata, selected_devices)
+            return self.async_update_reload_and_abort(entry, data=data, options=options)
         return self.async_create_entry(
             title=NAME,
-            data={
-                CONF_SELECTED_DEVICES: selected_devices,
-                CONF_SELECTED_MEDIAN_ENTITIES: sorted(self.selected_medians),
-                CONF_DEVICE_METADATA: metadata,
-                CONF_INCLUDE_DWD_POLLEN: self.include_dwd_pollen,
-                CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS: (
-                    self.include_dwd_precipitation_brandis
-                ),
-                CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN: (
-                    self.include_dwd_precipitation_belgershain
-                ),
-                CONF_INCLUDE_GEOBOX_BRANDIS: self.include_geobox_brandis,
-            },
+            data={CONF_DEVICE_METADATA: metadata},
+            options=self._selection_options(selected_devices),
         )
 
-    async def _async_initialize_config_service(self) -> None:
-        if self.config_service is None:
-            self.config_service = ConfigService(self.hass)
+    async def _async_check_mqtt(self, selected_devices: list[str]) -> str | None:
+        """Prüfe, ob der Broker alle ausgewählten Abonnements bestätigt."""
+        assert self.config_service is not None
+        try:
+            topics = await async_selected_topics(
+                self.config_service, selected_devices, sorted(self.selected_medians)
+            )
+        except MQTTSubscriptionError:
+            return _ERROR_MQTT_SUBSCRIPTION
+
+        mqtt = MQTTService(self.hass, self.config_service, f"setup-{uuid4().hex}")
+        error = None
+        try:
+            for topic in topics:
+                await mqtt.subscribe(topic, _async_ignore_probe_message)
+            await mqtt.async_verify_subscriptions(topics)
+        except MQTTSubscriptionError:
+            error = _ERROR_MQTT_SUBSCRIPTION
+        except MQTTConnectionError:
+            error = _ERROR_MQTT_CONNECTION
+        finally:
+            try:
+                await mqtt.disconnect()
+            except Exception:
+                _LOGGER.warning(
+                    "Die MQTT-Prüfverbindung konnte nicht vollständig getrennt werden"
+                )
+                error = error or _ERROR_MQTT_CONNECTION
+        return error
 
     @staticmethod
     def async_get_options_flow(
@@ -455,39 +606,31 @@ class ConfigFlow(
 
 class OptionsFlowHandler(
     _AccumulatingSelectionFlow,
-    config_entries.OptionsFlow,
+    config_entries.OptionsFlowWithReload,
 ):
     """Ändert die Geräteauswahl ohne bestehende Einträge zu verlieren."""
 
-    _start_step_id = "init"
+    _is_options_flow = True
 
     def __init__(self) -> None:
         self.config_service: ConfigService | None = None
         self._init_selection_state()
 
+    async def async_step_device_selection(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        """Speichere die gewählte Auswahl über die native Formularaktion."""
+        if user_input is None:
+            return self._show_device_selection_form(
+                self.visible_devices, self.visible_medians
+            )
+        self._apply_selection(user_input)
+        return await self.async_step_finish()
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        current_devices = list(self.config_entry.data.get(CONF_SELECTED_DEVICES, []))
-        current_medians = list(
-            self.config_entry.data.get(CONF_SELECTED_MEDIAN_ENTITIES, [])
-        )
-        self._init_selection_state(
-            current_devices,
-            current_medians,
-            bool(self.config_entry.data.get(CONF_INCLUDE_DWD_POLLEN, False)),
-            bool(
-                self.config_entry.data.get(
-                    CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False
-                )
-            ),
-            bool(
-                self.config_entry.data.get(
-                    CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False
-                )
-            ),
-            bool(self.config_entry.data.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)),
-        )
+    ) -> config_entries.ConfigFlowResult:
+        current_devices = self._init_existing_selection(self.config_entry)
         await self._async_initialize_config_service()
         assert self.config_service is not None
         self.config_service.register_entry_data(dict(self.config_entry.data))
@@ -502,11 +645,13 @@ class OptionsFlowHandler(
                 errors={"base": ERROR_CANNOT_CONNECT},
             )
 
-        return self._show_start_menu()
+        return self._show_device_selection_form(
+            set(self.devices), set(self.median_entities)
+        )
 
     async def async_step_finish(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> config_entries.ConfigFlowResult:
         if not self.selected_devices and not self.selected_medians:
             return self._show_device_selection_form(
                 set(self.devices),
@@ -525,37 +670,14 @@ class OptionsFlowHandler(
                 errors={"base": ERROR_CANNOT_CONNECT},
             )
 
-        new_data = {
-            **self.config_entry.data,
-            CONF_SELECTED_DEVICES: selected_devices,
-            CONF_SELECTED_MEDIAN_ENTITIES: sorted(self.selected_medians),
-            CONF_DEVICE_METADATA: metadata,
-        }
-        if self.extras_changed or CONF_INCLUDE_DWD_POLLEN in self.config_entry.data:
-            new_data[CONF_INCLUDE_DWD_POLLEN] = self.include_dwd_pollen
-        if (
-            self.extras_changed
-            or CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS in self.config_entry.data
-        ):
-            new_data[CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS] = (
-                self.include_dwd_precipitation_brandis
-            )
-        if (
-            self.extras_changed
-            or CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN in self.config_entry.data
-        ):
-            new_data[CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN] = (
-                self.include_dwd_precipitation_belgershain
-            )
-        if self.extras_changed or CONF_INCLUDE_GEOBOX_BRANDIS in self.config_entry.data:
-            new_data[CONF_INCLUDE_GEOBOX_BRANDIS] = self.include_geobox_brandis
-        self.hass.config_entries.async_update_entry(self.config_entry, data=new_data)
-        await self.hass.config_entries.async_reload(self.config_entry.entry_id)
-        return self.async_create_entry(title="", data={})
+        entry = self.config_entry
+        data, options = self._updated_entry_settings(entry, metadata, selected_devices)
 
-    async def _async_initialize_config_service(self) -> None:
-        if self.config_service is None:
-            self.config_service = ConfigService(self.hass)
+        data_changed = self.hass.config_entries.async_update_entry(entry, data=data)
+        if data_changed and options == entry.options:
+            # Eine reine Cache-Aktualisierung löst keinen nativen Options-Reload aus.
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return self.async_create_entry(title="", data=options)
 
 
 def _matches_query(item: dict[str, Any], query: str) -> bool:
@@ -596,7 +718,7 @@ def _multi_select(
                 )
             ],
             multiple=True,
-            mode=SelectSelectorMode.LIST,
+            mode=SelectSelectorMode.DROPDOWN,
             custom_value=False,
         )
     )
@@ -607,28 +729,9 @@ def _option_label(
     sensor_singular_text: str,
     sensor_plural_text: str,
 ) -> str:
-    item_id = str(item.get("id", ""))
-    name = str(item.get("name") or item_id)
-    display_id = _wrap_identifier(item_id)
-    identity = display_id if name == item_id else f"{name} · {display_id}"
+    name = item.get("name") or item.get("id", "")
     sensor_count = len(item.get("sensors", []))
     sensor_text = (
         sensor_singular_text if sensor_count == 1 else sensor_plural_text
     )
-    return f"{identity} ({sensor_count} {sensor_text})"
-
-
-def _wrap_identifier(identifier: str) -> str:
-    wrapped: list[str] = []
-    uninterrupted = 0
-    for index, character in enumerate(identifier):
-        wrapped.append(character)
-        if character in "-_":
-            wrapped.append("\u200b")
-            uninterrupted = 0
-        else:
-            uninterrupted += 1
-            if uninterrupted == 12 and index < len(identifier) - 1:
-                wrapped.append("\u200b")
-                uninterrupted = 0
-    return "".join(wrapped)
+    return f"{name} ({sensor_count} {sensor_text})"

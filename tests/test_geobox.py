@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from aiohttp import ClientError
+from freezegun import freeze_time
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -20,8 +23,8 @@ from custom_components.sensorbridge_partheland.const import (
     GEOBOX_BRANDIS_DEVICE_ID,
     GEOBOX_BRANDIS_SOURCE,
 )
+from custom_components.sensorbridge_partheland.coordinator import GeoBoxBrandisCoordinator
 from custom_components.sensorbridge_partheland.geobox import (
-    GeoBoxBrandisCoordinator,
     GeoBoxDataError,
     create_geobox_entities,
     parse_geobox_brandis,
@@ -98,14 +101,14 @@ def test_parse_geobox_brandis_preserves_null_and_hides_yesterday_total():
             "Station",
         ),
         (
-            _payload(de_rh200=101),
-            datetime(2026, 7, 23, 12, 10, tzinfo=UTC),
-            "Luftfeuchte",
-        ),
-        (
             _payload(),
             datetime(2026, 7, 23, 15, 1, tzinfo=UTC),
             "veraltet",
+        ),
+        (
+            _payload(de_datetime=1e300),
+            datetime(2026, 7, 23, 12, 10, tzinfo=UTC),
+            "Messzeit",
         ),
     ],
 )
@@ -116,18 +119,80 @@ def test_parse_geobox_brandis_rejects_invalid_or_stale_data(
         parse_geobox_brandis(payload, now=now)
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ([], "GeoBox-Antwort ist ungültig"),
+        ({**_payload(), "error": {"code": 503}}, "GeoBox-Antwort ist ungültig"),
+        ({"features": _payload()["features"] * 2}, "nicht eindeutig"),
+        ({"features": [{}]}, "Station 01038 fehlt"),
+        (_payload(de_label="  "), "Stationsname fehlt"),
+        (_payload(de_lat=-90.01), "Koordinaten sind ungültig"),
+        (_payload(de_lng=180.01), "Koordinaten sind ungültig"),
+        (_payload(de_lng=True), "Längengrad fehlt"),
+    ],
+)
+def test_invalid_station_response_is_rejected(payload, message):
+    with pytest.raises(GeoBoxDataError, match=message):
+        parse_geobox_brandis(payload, now=datetime(2026, 7, 23, 12, 10, tzinfo=UTC))
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("de_label", "Stationsname fehlt"),
+        ("de_lat", "Breitengrad fehlt"),
+        ("de_lng", "Längengrad fehlt"),
+        ("de_datetime", "Messzeit fehlt"),
+    ],
+)
+def test_required_station_attribute_is_missing(field, message):
+    payload = _payload()
+    del payload["features"][0]["attributes"][field]
+    with pytest.raises(GeoBoxDataError, match=message):
+        parse_geobox_brandis(payload, now=datetime(2026, 7, 23, 12, 10, tzinfo=UTC))
+
+
+def test_measurement_time_requires_aware_reference_and_respects_tolerance():
+    measured = datetime(2026, 7, 23, 12, tzinfo=UTC)
+    with pytest.raises(GeoBoxDataError, match="Zeitzone"):
+        parse_geobox_brandis(_payload(), now=measured.replace(tzinfo=None))
+    with pytest.raises(GeoBoxDataError, match="Zukunft"):
+        parse_geobox_brandis(_payload(), now=measured - timedelta(minutes=15, seconds=1))
+    for now in (measured - timedelta(minutes=15), measured + timedelta(hours=3)):
+        assert parse_geobox_brandis(_payload(), now=now)["measurement_time"] == measured
+
+
+def test_parse_geobox_brandis_marks_invalid_individual_values_unknown():
+    parsed = parse_geobox_brandis(
+        _payload(
+            de_rh200=101, de_gr200="unbekannt", de_wv200=-1,
+            de_prec=10**310, de_prec_sum=float("inf"),
+        ),
+        now=datetime(2026, 7, 23, 12, 10, tzinfo=UTC),
+    )
+
+    assert parsed["values"]["relative_humidity"] is None
+    assert parsed["values"]["solar_radiation_last_hour"] is None
+    assert parsed["values"]["wind_speed"] is None
+    assert parsed["values"]["precipitation_last_hour"] is None
+    assert parsed["values"]["precipitation_today"] is None
+    assert parsed["values"]["air_temperature"] == 15.4
+
+
 async def test_geobox_entities_have_stable_identity_and_semantics(hass):
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     coordinator = GeoBoxBrandisCoordinator(hass, entry)
+    entities = create_geobox_entities(coordinator)
+    assert all(entity.native_value is None for entity in entities)
+    assert all(entity.last_reset is None for entity in entities)
     coordinator.async_set_updated_data(
         parse_geobox_brandis(
             _payload(),
             now=datetime(2026, 7, 23, 12, 10, tzinfo=UTC),
         )
     )
-
-    entities = create_geobox_entities(coordinator)
 
     assert [entity.unique_id for entity in entities] == [
         "geobox:01038:air_temperature",
@@ -137,6 +202,9 @@ async def test_geobox_entities_have_stable_identity_and_semantics(hass):
         "geobox:01038:solar_radiation_last_hour",
         "geobox:01038:wind_speed",
         "geobox:01038:measurement_time",
+    ]
+    assert [entity.native_value for entity in entities] == [
+        15.4, 91.0, 0.0, 0.8, 208.0, 1.6, datetime(2026, 7, 23, 12, tzinfo=UTC),
     ]
     temperature = entities[0]
     precipitation_last_hour = entities[2]
@@ -158,6 +226,20 @@ async def test_geobox_entities_have_stable_identity_and_semantics(hass):
         (DOMAIN, GEOBOX_BRANDIS_DEVICE_ID)
     }
     assert temperature.device_info.manufacturer == "LfULG Sachsen"
+
+    coordinator.async_set_updated_data(
+        {
+            **coordinator.data,
+            "values": {**coordinator.data["values"], "wind_speed": None},
+        }
+    )
+    wind_speed = entities[5]
+    assert wind_speed.available is True
+    assert wind_speed.native_value is None
+
+    coordinator.async_set_updated_data({"values": [], "measurement_time": "unbekannt"})
+    assert temperature.native_value is None
+    assert timestamp.native_value is None
 
 
 async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
@@ -182,7 +264,7 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
 
     class _Session:
         def __init__(self):
-            self.responses = iter((_Response(200), _Response(304)))
+            self.responses = iter((_Response(200), _Response(304), _Response(304)))
             self.headers = []
 
         def get(self, *args, **kwargs):
@@ -191,31 +273,29 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
 
     session = _Session()
     mocker.patch(
-        "custom_components.sensorbridge_partheland.geobox."
+        "custom_components.sensorbridge_partheland.coordinator."
         "async_get_clientsession",
         return_value=session,
-    )
-    parse_mock = mocker.patch(
-        "custom_components.sensorbridge_partheland.geobox."
-        "parse_geobox_brandis",
-        side_effect=(
-            {"values": {"air_temperature": 15.4}},
-            {"values": {"air_temperature": 15.4}},
-        ),
     )
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     coordinator = GeoBoxBrandisCoordinator(hass, entry)
 
-    assert await coordinator._async_update_data() == {
-        "values": {"air_temperature": 15.4}
-    }
-    assert await coordinator._async_update_data() == {
-        "values": {"air_temperature": 15.4}
-    }
-    assert session.headers == [{}, {"If-None-Match": '"brandis-test"'}]
-    assert parse_mock.call_count == 2
-    assert parse_mock.call_args_list[1].args == (_payload(),)
+    assert coordinator.update_interval == timedelta(minutes=15)
+    with freeze_time("2026-07-23T12:10:00+00:00", real_asyncio=True):
+        data = await coordinator._async_update_data()
+        assert data["values"]["air_temperature"] == 15.4
+        assert await coordinator._async_update_data() == data
+
+    with freeze_time("2026-07-23T15:01:00+00:00", real_asyncio=True):
+        with pytest.raises(UpdateFailed, match="veraltet"):
+            await coordinator._async_update_data()
+
+    assert session.headers == [
+        {},
+        {"If-None-Match": '"brandis-test"'},
+        {"If-None-Match": '"brandis-test"'},
+    ]
 
 
 async def test_geobox_coordinator_rejects_not_modified_without_cache(
@@ -236,7 +316,7 @@ async def test_geobox_coordinator_rejects_not_modified_without_cache(
             return _Response()
 
     mocker.patch(
-        "custom_components.sensorbridge_partheland.geobox."
+        "custom_components.sensorbridge_partheland.coordinator."
         "async_get_clientsession",
         return_value=_Session(),
     )
@@ -246,6 +326,60 @@ async def test_geobox_coordinator_rejects_not_modified_without_cache(
 
     with pytest.raises(UpdateFailed, match="304 ohne"):
         await coordinator._async_update_data()
+
+
+async def test_geobox_logs_one_unreachable_transition_and_recovery(
+    hass, mocker, caplog
+):
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.status = 200
+    response.headers = {"ETag": '"brandis-test"'}
+    response.json = AsyncMock(return_value=_payload())
+    session = Mock()
+    session.get.side_effect = [
+        response,
+        ClientError("GeoBox nicht erreichbar"),
+        ClientError("GeoBox nicht erreichbar"),
+        response,
+        response,
+    ]
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.coordinator."
+        "async_get_clientsession",
+        return_value=session,
+    )
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    coordinator = GeoBoxBrandisCoordinator(hass, entry)
+    listener = Mock()
+    unsubscribe = coordinator.async_add_listener(listener)
+
+    with freeze_time("2026-07-23T12:10:00+00:00", real_asyncio=True), caplog.at_level(
+        logging.INFO, logger=coordinator.logger.name
+    ):
+        await coordinator.async_refresh()
+        initial_data = coordinator.data
+        listener.reset_mock()
+        for _ in range(2):
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success is False
+        for _ in range(2):
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success is True
+    unsubscribe()
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == coordinator.logger.name and record.levelno >= logging.INFO
+    ]
+    assert [record.getMessage() for record in records] == [
+        "GeoBox Agrarwetter Brandis ist nicht erreichbar: GeoBox nicht erreichbar",
+        "GeoBox Agrarwetter Brandis ist wieder erreichbar",
+    ]
+    assert coordinator.data == initial_data
+    assert listener.call_count == 2
 
 
 async def test_removing_geobox_device_disables_and_stops_only_source(hass):
@@ -281,7 +415,7 @@ async def test_removing_geobox_device_disables_and_stops_only_source(hass):
 
     assert await async_remove_config_entry_device(hass, entry, device) is True
 
-    assert entry.data[CONF_INCLUDE_GEOBOX_BRANDIS] is False
+    assert entry.options[CONF_INCLUDE_GEOBOX_BRANDIS] is False
     coordinator.async_shutdown.assert_awaited_once_with()
     other_coordinator.async_shutdown.assert_not_awaited()
     assert (

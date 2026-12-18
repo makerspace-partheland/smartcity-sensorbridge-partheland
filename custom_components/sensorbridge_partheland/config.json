@@ -61,6 +61,9 @@
       "soil_moisture",
       "leaf_moisture"
     ],
+    "conductivity": [
+      "soil_conductivity"
+    ],
     "pressure": [
       "Luftdruck",
       "pressure"
@@ -146,6 +149,11 @@
       "leaf_temperature": "°C"
     },
     "unit_conversions": {
+      "uv": {
+        "from_unit": "µW/cm²",
+        "to_unit": "W/m²",
+        "conversion_factor": 0.01
+      },
       "water_level": {
         "from_unit": "mm",
         "to_unit": "cm",
@@ -165,7 +173,7 @@
       "TempC2": "TEMPERATURE",
       "Luftfeuchte": "HUMIDITY",
       "Hum_SHT": "HUMIDITY",
-      "Luftdruck": "PRESSURE",
+      "Luftdruck": "ATMOSPHERIC_PRESSURE",
       "PM10": "PM10",
       "PM2.5": "PM25",
       "PM10_Max": "PM10",
@@ -174,11 +182,12 @@
       "Lautstaerke": "SOUND_PRESSURE",
       "Lautstaerke_Max": "SOUND_PRESSURE",
       "UV-Intensitaet": "IRRADIANCE",
-      "water_level": "WATER_LEVEL",
+      "water_level": "DISTANCE",
+      "water_depth": "DISTANCE",
       "temperature_case": "TEMPERATURE",
       "temperature": "TEMPERATURE",
       "humidity": "HUMIDITY",
-      "pressure": "PRESSURE",
+      "pressure": "ATMOSPHERIC_PRESSURE",
       "illuminance": "ILLUMINANCE",
       "uv": "IRRADIANCE",
       "noise": "SOUND_PRESSURE",
@@ -188,6 +197,9 @@
       "pm2_5": "PM25",
       "pm2_5_max": "PM25",
       "water_temperature": "TEMPERATURE",
+      "soil_moisture": "MOISTURE",
+      "leaf_moisture": "MOISTURE",
+      "soil_conductivity": "CONDUCTIVITY",
       "air_temperature": "TEMPERATURE",
       "soil_temperature": "TEMPERATURE",
       "leaf_temperature": "TEMPERATURE",
@@ -196,25 +208,29 @@
     "icons": {
       "TEMPERATURE": "mdi:thermometer",
       "HUMIDITY": "mdi:water-percent",
-      "PRESSURE": "mdi:gauge",
+      "ATMOSPHERIC_PRESSURE": "mdi:gauge",
       "PM25": "mdi:air-filter",
       "PM10": "mdi:air-filter",
       "ILLUMINANCE": "mdi:brightness-5",
       "SOUND_PRESSURE": "mdi:volume-high",
       "IRRADIANCE": "mdi:weather-sunny",
-      "WATER_LEVEL": "mdi:waves",
+      "DISTANCE": "mdi:waves",
+      "MOISTURE": "mdi:water-percent",
+      "CONDUCTIVITY": "mdi:lightning-bolt",
       "default": "mdi:sensor"
     },
     "device_class_enums": {
       "TEMPERATURE": "SensorDeviceClass.TEMPERATURE",
       "HUMIDITY": "SensorDeviceClass.HUMIDITY",
-      "PRESSURE": "SensorDeviceClass.PRESSURE",
+      "ATMOSPHERIC_PRESSURE": "SensorDeviceClass.ATMOSPHERIC_PRESSURE",
       "PM25": "SensorDeviceClass.PM25",
       "PM10": "SensorDeviceClass.PM10",
       "ILLUMINANCE": "SensorDeviceClass.ILLUMINANCE",
       "SOUND_PRESSURE": "SensorDeviceClass.SOUND_PRESSURE",
       "IRRADIANCE": "SensorDeviceClass.IRRADIANCE",
-      "WATER_LEVEL": "None"
+      "DISTANCE": "SensorDeviceClass.DISTANCE",
+      "MOISTURE": "SensorDeviceClass.MOISTURE",
+      "CONDUCTIVITY": "SensorDeviceClass.CONDUCTIVITY"
     }
   },
   "processing": {
@@ -223,6 +239,20 @@
     "create_entities_per_field": true,
     "filter_by_sensor_categories": true,
     "ignore_rssi_only_messages": true
+  },
+  "catalog_sensor_exclusions": {
+    "senseBox": [
+      "battery"
+    ],
+    "WaterLevel": [
+      "alert_level",
+      "battery",
+      "battery_voltage",
+      "distance",
+      "distance_to_ground",
+      "ultrasonic_sensor",
+      "water_name"
+    ]
   },
   "availability": {
     "default": "30m",

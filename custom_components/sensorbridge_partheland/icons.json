@@ -1,0 +1,39 @@
+{
+  "entity": {
+    "sensor": {
+      "legacy_device_meta": {
+        "default": "mdi:sensor"
+      },
+      "pollen_alder": {
+        "default": "mdi:flower-pollen"
+      },
+      "pollen_ash": {
+        "default": "mdi:flower-pollen"
+      },
+      "pollen_birch": {
+        "default": "mdi:flower-pollen"
+      },
+      "pollen_grasses": {
+        "default": "mdi:flower-pollen"
+      },
+      "pollen_hazel": {
+        "default": "mdi:flower-pollen"
+      },
+      "pollen_mugwort": {
+        "default": "mdi:flower-pollen"
+      },
+      "pollen_ragweed": {
+        "default": "mdi:flower-pollen"
+      },
+      "pollen_rye": {
+        "default": "mdi:flower-pollen"
+      },
+      "water_depth": {
+        "default": "mdi:waves"
+      },
+      "water_level": {
+        "default": "mdi:waves"
+      }
+    }
+  }
+}
