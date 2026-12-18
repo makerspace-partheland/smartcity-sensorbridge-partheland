@@ -80,6 +80,7 @@ jobs:
         uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ steps.test-stack.outputs.python_version }}
+          check-latest: true
 
       - name: Test- und Lint-Abhängigkeiten installieren
         env:
