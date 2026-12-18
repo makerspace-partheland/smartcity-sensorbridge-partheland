@@ -129,11 +129,33 @@ jobs:
         env:
           CANDIDATE_SHA: ${{ inputs.candidate-sha }}
         run: |
+          set -euo pipefail
           args=(--test-stack --uv-config "$RUNNER_TEMP/sensorbridge-uv.toml")
           if [[ -n "$CANDIDATE_SHA" ]]; then
             args+=(--marketplace-release)
           fi
           python3 .github/scripts/update_requirements.py "${args[@]}" >> "$GITHUB_OUTPUT"
+          requirements_file=requirements_test.txt
+          if [[ -n "$CANDIDATE_SHA" ]]; then
+            requirements_file="$RUNNER_TEMP/sensorbridge-release-test-requirements.txt"
+            python3 - "$requirements_file" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          lines = Path("requirements_test.txt").read_text().splitlines(keepends=True)
+          for name in ("homeassistant", "pytest-homeassistant"):
+              matches = [
+                  index for index, line in enumerate(lines)
+                  if re.fullmatch(rf"{name}\s*>=\s*[0-9]+(?:\.[0-9]+)*", line.strip())
+              ]
+              if len(matches) != 1:
+                  raise SystemExit(f"Die Testanforderung für {name} ist nicht eindeutig.")
+              lines[matches[0]] = ""
+          Path(sys.argv[1]).write_text("".join(lines))
+          PY
+          fi
+          echo "requirements_file=$requirements_file" >> "$GITHUB_OUTPUT"
 
       - name: Python einrichten
         if: steps.previous.outputs.passed != 'true'
@@ -146,18 +168,20 @@ jobs:
         if: steps.previous.outputs.passed != 'true'
         env:
           TESTED_HA: ${{ steps.test-stack.outputs.homeassistant_version }}
+          TEST_REQUIREMENTS: ${{ steps.test-stack.outputs.requirements_file }}
         run: |
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/sensorbridge-uv"
           "$RUNNER_TEMP/sensorbridge-uv/bin/python" -m pip install --only-binary=:all: --require-hashes -r .github/requirements-ci.txt
           "$RUNNER_TEMP/sensorbridge-uv/bin/uv" pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
             --config-file "$RUNNER_TEMP/sensorbridge-uv.toml" -c "$RUNNER_TEMP/sensorbridge-uv.constraints.txt" \
-            -r requirements_test.txt "pytest-homeassistant==$TESTED_HA"
+            -r "$TEST_REQUIREMENTS" "homeassistant==$TESTED_HA" "pytest-homeassistant==$TESTED_HA"
 
       - name: Laufzeitabhängigkeiten der Integration installieren
         if: steps.previous.outputs.passed != 'true'
         env:
           TESTED_HA: ${{ steps.test-stack.outputs.homeassistant_version }}
+          TEST_REQUIREMENTS: ${{ steps.test-stack.outputs.requirements_file }}
         run: |
           set -euo pipefail
           manifest=custom_components/sensorbridge_partheland/manifest.json
@@ -169,8 +193,8 @@ jobs:
           mapfile -t runtime_requirements < "$requirements_file"
           "$RUNNER_TEMP/sensorbridge-uv/bin/uv" --version
           "$RUNNER_TEMP/sensorbridge-uv/bin/uv" pip install --python "$(command -v python)" --index-url https://pypi.org/simple \
-            --config-file "$RUNNER_TEMP/sensorbridge-uv.toml" -c "$constraints" -r requirements_test.txt \
-            "pytest-homeassistant==$TESTED_HA" -- "${runtime_requirements[@]}"
+            --config-file "$RUNNER_TEMP/sensorbridge-uv.toml" -c "$constraints" -r "$TEST_REQUIREMENTS" \
+            "homeassistant==$TESTED_HA" "pytest-homeassistant==$TESTED_HA" -- "${runtime_requirements[@]}"
 
       - name: Lint und Paketerfassung prüfen
         if: steps.previous.outputs.passed != 'true' && github.event_name == 'pull_request'
