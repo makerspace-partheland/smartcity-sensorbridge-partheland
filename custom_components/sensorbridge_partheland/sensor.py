@@ -314,10 +314,6 @@ async def create_device_entities(
             "external_urls": urls,
         }, config_service)
         meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
-        meta_entity._attr_icon = {
-            "sensebox": "mdi:memory", "median": "mdi:chart-box-outline",
-            "waterlevel": "mdi:waves", "temperature": "mdi:thermometer",
-        }.get(device_type, "mdi:sensor")
         entities.append(meta_entity)
 
         # 2) Sensor-Reihenfolge pro Typ: wichtigstes zuerst
@@ -440,7 +436,6 @@ async def create_median_entities(
             },
         }
         meta_entity = SensorBridgeSensor(coordinator, meta_entity_data, config_service)
-        meta_entity._attr_icon = "mdi:chart-box-outline"
         meta_entity._attr_entity_category = EntityCategory.DIAGNOSTIC
         entities.append(meta_entity)
 
@@ -532,7 +527,6 @@ class SensorBridgeSensor(SensorEntity):
         # Sensor-Attribute asynchron laden
         self._attr_device_class = None
         self._attr_native_unit_of_measurement = None
-        self._attr_icon = "mdi:sensor"
 
         # State-Class bestimmen
         if sensor_name == "__device_meta":
@@ -635,11 +629,6 @@ class SensorBridgeSensor(SensorEntity):
                 raw_sensor_name if isinstance(raw_sensor_name, str) else ""
             )
             device_class_str = self._attr_device_class.name if self._attr_device_class else None
-            # Icon setzen (für Meta explizit lassen)
-            if sensor_name != "__device_meta":
-                self._attr_icon = await self._get_sensor_icon(
-                    sensor_name, device_class_str
-                )
 
             # Home Assistant speichert den übersetzten Originalnamen in der
             # Entity-Registry. Daher richtet sich die Benennung nach der
@@ -659,13 +648,11 @@ class SensorBridgeSensor(SensorEntity):
 
             _LOGGER.info(
                 "Sensor attributes loaded for %s: "
-                "translation_key='%s', unit='%s', device_class='%s', "
-                "icon='%s'",
+                "translation_key='%s', unit='%s', device_class='%s'",
                 self._attr_unique_id,
                 self._attr_translation_key,
                 self._attr_native_unit_of_measurement,
                 device_class_str,
-                self._attr_icon,
             )
 
             # Namen-Änderungen ggf. in den Zustand übernehmen
@@ -698,41 +685,6 @@ class SensorBridgeSensor(SensorEntity):
                 "Error converting device class %s: %s", device_class_str, e
             )
             return None
-
-    async def _get_sensor_icon(
-        self, sensor_name: str, device_class_str: Optional[str]
-    ) -> str:
-        """Bestimmt das Icon für einen Sensor."""
-        try:
-            # Icon-Mapping aus Konfiguration laden
-            icons = await self.config_service.get_icons()
-
-            # Sensor-Kategorien laden
-            sensor_categories = (
-                await self.config_service.get_sensor_categories()
-            )
-
-            # Sensor-Kategorie bestimmen
-            sensor_category = "unknown"
-            for category, sensors in sensor_categories.items():
-                if sensor_name in sensors:
-                    sensor_category = category
-                    break
-
-            # Icon basierend auf Device-Class (höchste Priorität)
-            if device_class_str and device_class_str in icons:
-                return icons[device_class_str]
-
-            # Icon basierend auf Sensor-Kategorie
-            if sensor_category in icons:
-                return icons[sensor_category]
-
-            # Default-Icon aus Konfiguration
-            return icons.get("default", "mdi:sensor")
-
-        except Exception as e:
-            _LOGGER.error("Error determining sensor icon: %s", e)
-            return "mdi:sensor"
 
     def _format_duration(self, seconds: float) -> str:
         """Formatiert eine Dauer kurz (z. B. 'vor 5 min', 'vor 2 Std.')."""

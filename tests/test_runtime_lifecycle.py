@@ -8,6 +8,7 @@ import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+from homeassistant.helpers.icon import async_get_icons
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant.common import MockConfigEntry
@@ -83,6 +84,13 @@ async def test_home_assistant_loads_sensorbridge(hass):
     assert await async_setup_component(hass, DOMAIN, {})
     assert DOMAIN in hass.config.components
 
+    icons = await async_get_icons(hass, "entity", [DOMAIN])
+    sensor_icons = icons[DOMAIN]["sensor"]
+    assert sensor_icons["legacy_device_meta"]["default"] == "mdi:sensor"
+    assert sensor_icons["pollen_hazel"]["default"] == "mdi:flower-pollen"
+    assert sensor_icons["water_level"]["default"] == "mdi:waves"
+    assert sensor_icons["water_depth"]["default"] == "mdi:waves"
+
 
 async def test_invalid_local_configuration_stops_setup_before_platforms(hass, mocker):
     entry = MockConfigEntry(domain=DOMAIN, data={})
@@ -90,8 +98,10 @@ async def test_invalid_local_configuration_stops_setup_before_platforms(hass, mo
     mocker.patch.object(ConfigService, "validate_config", return_value=False)
     forward = mocker.patch.object(hass.config_entries, "async_forward_entry_setups")
 
-    with pytest.raises(ConfigEntryError, match="Lokale Integrationskonfiguration ist ungültig"):
+    with pytest.raises(ConfigEntryError) as exc:
         await async_setup_entry(hass, entry)
+    assert exc.value.translation_domain == DOMAIN
+    assert exc.value.translation_key == "invalid_local_configuration"
 
     forward.assert_not_awaited()
     assert getattr(entry, "runtime_data", None) is None
@@ -312,8 +322,11 @@ async def test_transient_coordinator_failure_becomes_not_ready(hass, mocker):
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
 
-    with pytest.raises(ConfigEntryNotReady, match="mqtt unavailable"):
+    with pytest.raises(ConfigEntryNotReady) as exc:
         await async_setup_entry(hass, entry)
+    assert exc.value.translation_domain == DOMAIN
+    assert exc.value.translation_key == "startup_retry"
+    assert str(exc.value.__cause__) == "mqtt unavailable"
 
     coordinator.async_shutdown.assert_awaited_once_with()
     assert entry.runtime_data is None
@@ -546,7 +559,7 @@ async def test_unload_retries_failed_runtime_resources_internally(
 
 
 @pytest.mark.parametrize("failed_source", ["mqtt", DWD_POLLEN_SOURCE])
-async def test_incomplete_shutdown_reports_failed_unload_to_home_assistant(
+async def test_incomplete_runtime_cleanup_keeps_home_assistant_reloadable(
     hass, mocker, failed_source
 ):
     coordinator = AsyncMock()
@@ -556,7 +569,11 @@ async def test_incomplete_shutdown_reports_failed_unload_to_home_assistant(
         (coordinator, pollen) if failed_source == "mqtt" else (pollen, coordinator)
     )
     failed.async_shutdown.side_effect = RuntimeError("shutdown failed")
-    _prepare_setup(hass, mocker, [runtime])
+    replacement = _runtime(AsyncMock())
+    _prepare_setup(hass, mocker, [runtime, replacement])
+    schedule_cleanup = mocker.patch(
+        "custom_components.sensorbridge_partheland._async_schedule_pending_runtime_cleanup"
+    )
     entry = MockConfigEntry(domain=DOMAIN, version=CONFIG_ENTRY_VERSION, data={})
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -567,14 +584,22 @@ async def test_incomplete_shutdown_reports_failed_unload_to_home_assistant(
         return_value=True,
     )
 
-    assert await hass.config_entries.async_unload(entry.entry_id) is False
-    assert entry.state is ConfigEntryState.FAILED_UNLOAD
-    assert entry.runtime_data is runtime
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert getattr(entry, "runtime_data", None) is None
     assert unload_platform.await_count == len(PLATFORMS)
     assert failed.async_shutdown.await_count == 3
     successful.async_shutdown.assert_awaited_once_with()
+    assert hass.data[DOMAIN][_PENDING_RUNTIME_SHUTDOWNS][entry.entry_id] is runtime
+    schedule_cleanup.assert_called_once_with(hass, entry, runtime)
+
+    failed.async_shutdown.side_effect = None
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data is replacement
+    assert failed.async_shutdown.await_count == 4
+    successful.async_shutdown.assert_awaited_once_with()
     assert _PENDING_RUNTIME_SHUTDOWNS not in hass.data.get(DOMAIN, {})
-    assert _PENDING_RUNTIME_TASKS not in hass.data.get(DOMAIN, {})
 
 
 async def test_pending_runtime_cleanup_retries_without_followup_setup(
@@ -703,11 +728,10 @@ async def test_setup_does_not_replace_incompletely_stopped_runtime(
         new_callable=AsyncMock,
     )
 
-    with pytest.raises(
-        ConfigEntryNotReady,
-        match="Vorherige SensorBridge-Runtime",
-    ):
+    with pytest.raises(ConfigEntryNotReady) as exc:
         await async_setup_entry(hass, entry)
+    assert exc.value.translation_domain == DOMAIN
+    assert exc.value.translation_key == "previous_runtime_cleanup"
 
     assert failed_supplemental.async_shutdown.await_count == 3
     coordinator.async_shutdown.assert_awaited_once_with()
@@ -747,8 +771,10 @@ async def test_failed_setup_schedules_incomplete_runtime_shutdown(
     )
     schedule_cleanup.assert_called_once_with(hass, entry, runtime)
 
-    with pytest.raises(ConfigEntryNotReady, match="Ausstehende SensorBridge-Runtime"):
+    with pytest.raises(ConfigEntryNotReady) as exc:
         await async_setup_entry(hass, entry)
+    assert exc.value.translation_domain == DOMAIN
+    assert exc.value.translation_key == "pending_runtime_cleanup"
 
     assert coordinator.async_shutdown.await_count == 6
     forward_entry_setups.assert_awaited_once()

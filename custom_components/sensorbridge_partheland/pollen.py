@@ -123,7 +123,6 @@ class DwdPollenSensor(
     _attr_attribution = "Datenbasis: Deutscher Wetterdienst"
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_has_entity_name = True
-    _attr_icon = "mdi:flower-pollen"
     _attr_options = POLLEN_OPTIONS
 
     def __init__(

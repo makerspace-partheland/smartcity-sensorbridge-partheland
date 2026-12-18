@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EntityCategory
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.sensorbridge_partheland import (
@@ -267,6 +268,12 @@ async def test_migration_then_reload_preserves_selection_and_registry(
         assert station.entry_type is None
         assert entity_registry.async_get(sensor_id).device_id == station.id
         assert entity_registry.async_get(old_tracker.entity_id) is None
+        issues = ir.async_get(hass)
+        issue = issues.async_get_issue(DOMAIN, f"legacy_trackers_removed_{entry_id}")
+        assert issue is not None
+        assert issue.config_entry_id == entry_id
+        assert issue.is_persistent
+        assert issue.translation_key == "legacy_trackers_removed"
         diag_id = entity_registry.async_get_entity_id(
             "sensor", DOMAIN, f"{station_id}___device_meta"
         )

@@ -112,7 +112,9 @@ class MQTTServiceProtocol(Protocol):
         """Verbindet zum MQTT-Broker."""
         ...
     
-    async def async_verify_subscriptions(self, expected_topics: list[str]) -> None:
+    async def async_verify_subscriptions(
+        self, expected_topics: list[str], *, require_all: bool = True
+    ) -> None:
         """Prüft die Verbindung und die Bestätigung aller geforderten Topics."""
         ...
 

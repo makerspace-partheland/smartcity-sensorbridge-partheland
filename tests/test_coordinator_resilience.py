@@ -54,7 +54,7 @@ class RecoveringMQTTService:
         self._connected = self.connection_attempts >= 2
         return self._connected
 
-    async def async_verify_subscriptions(self, expected_topics):
+    async def async_verify_subscriptions(self, expected_topics, *, require_all=True):
         if not await self.connect():
             raise MQTTConnectionError("MQTT nicht verbunden")
         await self.restore_subscriptions()
@@ -100,7 +100,7 @@ class ConnectingMQTTService(RecoveringMQTTService):
         self.attempting = asyncio.Event()
         self.confirmed = asyncio.Event()
 
-    async def async_verify_subscriptions(self, expected_topics):
+    async def async_verify_subscriptions(self, expected_topics, *, require_all=True):
         await self.connect()
         self.attempting.set()
         await self.confirmed.wait()
@@ -611,30 +611,22 @@ def station_and_median(hass):
     return coordinator
 
 
-async def test_missing_median_topic_is_retried_before_reporting_a_connection(station_and_median):
+async def test_missing_median_topic_is_retried_without_disabling_the_station(station_and_median):
     coordinator = station_and_median
     mqtt_service = coordinator.mqtt_service
     medians = coordinator.config_service.get_median_entities
     medians.side_effect = [[], [{"id": "median"}], [{"id": "median", "topic_pattern": "median/Ort"}]]
-    mqtt_service.connect = AsyncMock(return_value=True)
     try:
-        assert not await coordinator.async_start()
-        await coordinator.async_refresh()
-        assert isinstance(coordinator.last_exception, UpdateFailed)
-        assert "Kein MQTT-Topic für Median median" in str(coordinator.last_exception)
-        assert not coordinator.last_update_success
-        mqtt_service.connect.assert_not_awaited()
-        assert not mqtt_service.callbacks
+        assert await coordinator.async_start()
+        assert mqtt_service.active_subscriptions == {"sensoren/station"}
 
-        await coordinator.async_refresh()
-        assert set(mqtt_service.callbacks) == {"sensoren/station", "median/Ort"}
-        assert "Verbindung wird hergestellt" in str(coordinator.last_exception)
-        assert not coordinator.last_update_success
-
-        mqtt_service._connected = True
         await coordinator.async_refresh()
         assert coordinator.last_update_success
-        assert mqtt_service.active_subscriptions == set(mqtt_service.callbacks)
+        assert mqtt_service.active_subscriptions == {"sensoren/station"}
+
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        assert mqtt_service.active_subscriptions == {"sensoren/station", "median/Ort"}
     finally:
         await coordinator.async_shutdown()
 

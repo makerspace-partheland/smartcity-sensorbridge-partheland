@@ -918,6 +918,82 @@ def test_option_labels_show_one_name_and_the_sensor_count(item, expected):
     assert _option_label(item, "Sensor", "Sensoren") == expected
 
 
+async def test_reconfigure_keeps_entry_and_existing_settings_after_retry(
+    hass: HomeAssistant, mock_config_service, mock_integration_setup, mocker,
+):
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from custom_components.sensorbridge_partheland.config_flow import ConfigFlow
+
+    mock_integration_setup(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=NAME,
+        data={CONF_SELECTED_DEVICES: ["Naunhof_Nr1"], "other_data": "keep"},
+        options={
+            CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+            CONF_INCLUDE_GEOBOX_BRANDIS: True,
+            "other_option": "keep",
+        },
+        unique_id="existing-sensorbridge",
+    )
+    entry.add_to_hass(hass)
+    mqtt_check = mocker.patch.object(
+        ConfigFlow, "_async_check_mqtt", side_effect=["mqtt_connection_failed", None]
+    )
+    flow = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+    )
+    flow_id = flow["flow_id"]
+    assert flow["type"] == FlowResultType.MENU
+    assert flow["step_id"] == "reconfigure"
+    refreshed = await hass.config_entries.flow.async_configure(flow_id)
+    assert refreshed["type"] == FlowResultType.MENU
+    assert refreshed["step_id"] == "reconfigure"
+    mock_config_service.get_selection_candidates.assert_awaited_once_with(["Naunhof_Nr1"])
+
+    form = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "all_devices"}
+    )
+    selection = {
+        key.schema: key.default()
+        for key in form["data_schema"].schema
+        if key.schema in {"stations", CONF_SELECTED_MEDIAN_ENTITIES}
+    }
+    assert selection == {
+        "stations": ["Naunhof_Nr1"],
+        CONF_SELECTED_MEDIAN_ENTITIES: ["median_Naunhof"],
+    }
+    selection["stations"].append("Naunhof_Nr2")
+    await hass.config_entries.flow.async_configure(flow_id, selection)
+    failure = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "finish"}
+    )
+    assert failure["errors"] == {"base": "mqtt_connection_failed"}
+    assert entry.data == {CONF_SELECTED_DEVICES: ["Naunhof_Nr1"], "other_data": "keep"}
+    hass.config_entries.async_reload.assert_not_awaited()
+
+    await hass.config_entries.flow.async_configure(flow_id, selection)
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"next_step_id": "finish"}
+    )
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
+    assert entry.unique_id == "existing-sensorbridge"
+    assert entry.options[CONF_SELECTED_DEVICES] == selection["stations"]
+    assert entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_Naunhof"]
+    assert entry.options[CONF_INCLUDE_GEOBOX_BRANDIS] is True
+    assert entry.options["other_option"] == "keep"
+    assert set(entry.data[CONF_DEVICE_METADATA]) == set(selection["stations"])
+    assert entry.data["other_data"] == "keep"
+    assert CONF_SELECTED_DEVICES not in entry.data
+    assert mqtt_check.await_count == 2
+    hass.config_entries.async_reload.assert_awaited_once_with(entry.entry_id)
+
+
 @pytest.mark.parametrize("selected_station", ["Naunhof_Nr1", "Naunhof_Nr2"])
 async def test_options_flow_sync_entry(
     hass: HomeAssistant, mock_config_service, mock_integration_setup, selected_station

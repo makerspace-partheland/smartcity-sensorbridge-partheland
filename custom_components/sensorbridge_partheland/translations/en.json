@@ -1,5 +1,17 @@
 {
   "exceptions": {
+    "invalid_local_configuration": {
+      "message": "The local SensorBridge configuration is invalid."
+    },
+    "pending_runtime_cleanup": {
+      "message": "SensorBridge could not finish cleaning up after a failed start."
+    },
+    "previous_runtime_cleanup": {
+      "message": "The previous SensorBridge instance could not be stopped."
+    },
+    "startup_retry": {
+      "message": "SensorBridge could not receive data from the selected sources. Check the network connection and whether the sources are reachable."
+    },
     "translation_entry_not_loaded": {
       "message": "A SensorBridge entry must be loaded to run translation diagnostics."
     },
@@ -16,9 +28,22 @@
       "message": "The bundled German translation file could not be read or parsed: {reason}"
     }
   },
+  "issues": {
+    "legacy_trackers_removed": {
+      "title": "SensorBridge removed old location trackers",
+      "description": "Check your zone and presence automations. If they use a removed SensorBridge tracker, update the trigger or condition. The station coordinates are in the device status attributes."
+    }
+  },
   "config": {
     "step": {
       "user": {
+        "title": "Select measurement sources",
+        "menu_options": {
+          "search": "Search measurement sources",
+          "all_devices": "Show all measurement sources"
+        }
+      },
+      "reconfigure": {
         "title": "Select measurement sources",
         "menu_options": {
           "search": "Search measurement sources",
@@ -29,7 +54,7 @@
         "title": "Measurement station catalog unavailable",
         "menu_options": {
           "retry_catalog": "Reload catalog",
-          "all_devices": "Select available medians"
+          "all_devices": "Show available measurement sources"
         }
       },
       "search": {
@@ -96,6 +121,7 @@
       "validierungsfehler": "Configuration validation error"
     },
     "abort": {
+      "reconfigure_successful": "The selection of measurement sources was saved.",
       "already_configured": "Integration is already configured",
       "no_devices_available": "No measurement sources available",
       "single_instance_allowed": "Only one instance of the integration is allowed. Use 'Configure' to add more measurement sources."

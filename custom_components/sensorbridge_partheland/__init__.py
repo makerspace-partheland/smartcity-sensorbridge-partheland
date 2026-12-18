@@ -23,6 +23,7 @@ from homeassistant.exceptions import (
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -166,7 +167,9 @@ async def _async_create_runtime(
     config_service = ConfigService(hass)
     config_service.register_entry_data(dict(entry.data))
     if not await config_service.validate_config():
-        raise ConfigEntryError("Lokale Integrationskonfiguration ist ungültig")
+        raise ConfigEntryError(
+            translation_domain=DOMAIN, translation_key="invalid_local_configuration"
+        )
 
     mqtt_service = MQTTService(hass, config_service, entry.entry_id)
     parser_service = ParserService(hass, config_service)
@@ -465,6 +468,8 @@ async def _async_unload_runtime(
     hass: HomeAssistant,
     entry: SensorBridgeConfigEntry,
     runtime: SensorBridgeRuntimeData,
+    *,
+    allow_incomplete_shutdown: bool = False,
 ) -> bool:
     """Entlade Plattformen und Runtime mit wiederholbarem Fehler-Retry."""
     if not await _async_unload_runtime_platforms(hass, entry, runtime):
@@ -475,9 +480,15 @@ async def _async_unload_runtime(
             "Runtime-Cleanup blieb nach %d Versuchen unvollständig",
             _SHUTDOWN_ATTEMPTS,
         )
-        return False
+        if not allow_incomplete_shutdown:
+            return False
+        hass.data.setdefault(DOMAIN, {}).setdefault(
+            _PENDING_RUNTIME_SHUTDOWNS, {}
+        )[entry.entry_id] = runtime
+        _async_schedule_pending_runtime_cleanup(hass, entry, runtime)
+    else:
+        _async_remove_pending_runtime(hass, entry.entry_id, runtime)
 
-    _async_remove_pending_runtime(hass, entry.entry_id, runtime)
     entry.runtime_data = None
     return True
 
@@ -505,8 +516,7 @@ async def async_setup_entry(
             )
             if not runtime_shutdown:
                 raise ConfigEntryNotReady(
-                    "Ausstehende SensorBridge-Runtime konnte nicht beendet "
-                    "werden"
+                    translation_domain=DOMAIN, translation_key="pending_runtime_cleanup"
                 )
             _async_remove_pending_runtime(
                 hass, entry.entry_id, pending_runtime
@@ -519,7 +529,7 @@ async def async_setup_entry(
             hass, entry, previous_runtime
         ):
             raise ConfigEntryNotReady(
-                "Vorherige SensorBridge-Runtime konnte nicht beendet werden"
+                translation_domain=DOMAIN, translation_key="previous_runtime_cleanup"
             )
 
         _LOGGER.info(
@@ -657,7 +667,7 @@ async def async_setup_entry(
                 )
         if isinstance(err, UpdateFailed):
             raise ConfigEntryNotReady(
-                f"SensorBridge konnte nicht gestartet werden: {err}"
+                translation_domain=DOMAIN, translation_key="startup_retry",
             ) from err
         raise
 
@@ -671,7 +681,9 @@ async def async_unload_entry(
     runtime = entry.runtime_data
     if runtime is None:
         return True
-    if not await _async_unload_runtime(hass, entry, runtime):
+    if not await _async_unload_runtime(
+        hass, entry, runtime, allow_incomplete_shutdown=True
+    ):
         return False
 
     clear_availability_log_state(hass, entry.entry_id)
@@ -831,6 +843,7 @@ async def _async_cleanup_unselected_entities_and_devices(
     device_registry = dr.async_get(hass)
 
     selected = selected_devices | selected_median | selected_supplemental
+    tracker_removed = False
     for device in dr.async_entries_for_config_entry(
         device_registry, entry.entry_id
     ):
@@ -854,10 +867,23 @@ async def _async_cleanup_unselected_entities_and_devices(
             )
             if legacy_tracker or not selected_device:
                 entity_registry.async_remove(reg_entry.entity_id)
+                tracker_removed |= legacy_tracker
         if not selected_device and not er.async_entries_for_device(
             entity_registry, device.id, include_disabled_entities=True
         ):
             device_registry.async_remove_device(device.id)
+
+    if tracker_removed:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            f"legacy_trackers_removed_{entry.entry_id}",
+            config_entry_id=entry.entry_id,
+            is_fixable=False,
+            is_persistent=True,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="legacy_trackers_removed",
+        )
 
 
 def _registered_sensors(hass: HomeAssistant) -> list[er.RegistryEntry]:

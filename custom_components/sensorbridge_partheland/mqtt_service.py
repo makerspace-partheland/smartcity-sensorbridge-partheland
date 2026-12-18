@@ -147,7 +147,9 @@ class MQTTService(MQTTServiceProtocol):
 
             return await self._connect_locked()
 
-    async def async_verify_subscriptions(self, expected_topics: list[str]) -> None:
+    async def async_verify_subscriptions(
+        self, expected_topics: list[str], *, require_all: bool = True
+    ) -> None:
         """Prüft die Verbindung und die Broker-Bestätigung für vorgemerkte Topics."""
         topics = tuple(dict.fromkeys(expected_topics))
         if not topics:
@@ -184,12 +186,25 @@ class MQTTService(MQTTServiceProtocol):
                         raise MQTTConnectionError("MQTT-Verbindung wurde getrennt")
                     connection_confirmed = True
                     client, generation = self.client, self._connection_generation
-                    for topic in topics:
-                        if topic not in self._active_subscriptions:
+                    pending_topics = [
+                        topic for topic in topics if topic not in self._active_subscriptions
+                    ]
+                    if require_all:
+                        for topic in pending_topics:
                             try:
                                 await self._subscribe_topic(topic)
                             except ValueError as err:
                                 raise MQTTSubscriptionError(f"MQTT-Topic {topic} ist ungültig") from err
+                    else:
+                        results = await asyncio.gather(
+                            *(self._subscribe_topic(topic) for topic in pending_topics),
+                            return_exceptions=True,
+                        )
+                        for result in results:
+                            if isinstance(result, BaseException) and not isinstance(
+                                result, (MQTTSubscriptionError, ValueError)
+                            ):
+                                raise result
                     if (
                         self.client is not client
                         or self._connection_generation != generation
@@ -197,11 +212,15 @@ class MQTTService(MQTTServiceProtocol):
                         or self._stopping
                     ):
                         raise MQTTConnectionError("MQTT-Verbindung wurde während der Prüfung getrennt")
+                    if not require_all and not any(self.is_topic_active(topic) for topic in topics):
+                        raise MQTTSubscriptionError("Kein MQTT-Abonnement wurde bestätigt")
                 finally:
                     self._connection_confirmation = None
                     confirmation.cancel()
         except TimeoutError as err:
             if connection_confirmed:
+                if not require_all and any(self.is_topic_active(topic) for topic in topics):
+                    return
                 raise MQTTSubscriptionError("Der Broker hat nicht alle MQTT-Abonnements bestätigt") from err
             raise MQTTConnectionError("Der Broker hat die MQTT-Verbindung nicht bestätigt") from err
 

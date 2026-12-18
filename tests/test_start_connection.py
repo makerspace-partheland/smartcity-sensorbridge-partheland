@@ -18,6 +18,7 @@ from custom_components.sensorbridge_partheland.const import (
     CONF_DEVICE_METADATA,
     CONF_INCLUDE_DWD_POLLEN,
     CONF_SELECTED_DEVICES,
+    CONF_SELECTED_MEDIAN_ENTITIES,
     CONFIG_ENTRY_VERSION,
     DOMAIN,
     DWD_POLLEN_SOURCE,
@@ -41,7 +42,7 @@ _POLLEN_UNIQUE_ID = "dwd_pollen:81:hazel"
 def mqtt_startup(mocker):
     status = SimpleNamespace(connected=True, subscribed=True, checked=asyncio.Event())
 
-    async def verify(service, expected_topics):
+    async def verify(service, expected_topics, *, require_all=True):
         assert set(expected_topics) == {_TOPIC}
         assert _TOPIC in service._callbacks
         status.checked.set()
@@ -179,6 +180,24 @@ async def test_selected_station_without_topic_is_retried(
     assert config_entry.state is ConfigEntryState.SETUP_RETRY
     assert config_entry.runtime_data is None
     verification.assert_not_awaited()
+
+
+async def test_removed_median_does_not_prevent_selected_station_from_loading(
+    hass, config_entry, mqtt_startup,
+):
+    _, verification = mqtt_startup
+    hass.config_entries.async_update_entry(
+        config_entry,
+        options={**config_entry.options, CONF_SELECTED_MEDIAN_ENTITIES: ["median_removed"]},
+    )
+
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert config_entry.options[CONF_SELECTED_MEDIAN_ENTITIES] == ["median_removed"]
+    assert _entity_id(hass, _TEMPERATURE_UNIQUE_ID) is not None
+    verification.assert_awaited_once()
 
 
 async def test_working_pollen_source_loads_when_mqtt_is_unavailable(

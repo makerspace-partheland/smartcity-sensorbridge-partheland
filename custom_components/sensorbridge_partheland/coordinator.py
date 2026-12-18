@@ -83,14 +83,18 @@ async def _async_mqtt_sources(
     config_service: ConfigServiceProtocol,
     selected_devices: list[str],
     selected_medians: list[str],
+    *,
+    require_all: bool = True,
 ) -> dict[str, _MqttSource]:
     """Ordnet jeder ausgewählten Messstelle und jedem Median das MQTT-Topic zu."""
     sources: dict[str, _MqttSource] = {}
     for device_id in selected_devices:
         device = await config_service.get_device_by_id(device_id) or {}
         topic = device.get("topic_pattern")
-        if not isinstance(topic, str) or not topic:
-            raise MQTTSubscriptionError(f"Kein MQTT-Topic für Messstelle {device_id}")
+        if not isinstance(topic, str) or not topic or "+" in topic or "#" in topic:
+            if require_all:
+                raise MQTTSubscriptionError(f"Kein konkretes MQTT-Topic für Messstelle {device_id}")
+            continue
         name = device.get("name")
         device_type = device.get("type")
         sources[device_id] = _MqttSource(
@@ -108,8 +112,10 @@ async def _async_mqtt_sources(
         for median_id in selected_medians:
             median = medians.get(median_id, {})
             topic = median.get("topic_pattern")
-            if not isinstance(topic, str) or not topic:
-                raise MQTTSubscriptionError(f"Kein MQTT-Topic für Median {median_id}")
+            if not isinstance(topic, str) or not topic or "+" in topic or "#" in topic:
+                if require_all:
+                    raise MQTTSubscriptionError(f"Kein konkretes MQTT-Topic für Median {median_id}")
+                continue
             name = median.get("name")
             sources[median_id] = _MqttSource(
                 topic, name if isinstance(name, str) and name else median_id, "median"
@@ -387,17 +393,19 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
     async def _async_check_mqtt(self, *, initial: bool) -> Dict[str, Any]:
         _LOGGER.debug("Führe Health Check durch")
 
-        if not self._mqtt_topics and (self.selected_devices or self.selected_median_entities):
+        if not initial and self._selected_source_ids().difference(self._mqtt_sources):
+            previous_topics = set(self._mqtt_topics)
             try:
                 await self._setup_mqtt_topics()
-                await self._subscribe_to_topics()
+                new_topics = [topic for topic in self._mqtt_topics if topic not in previous_topics]
+                await self._subscribe_to_topics(new_topics)
             except (MQTTConnectionError, MQTTSubscriptionError) as err:
                 raise UpdateFailed(str(err)) from err
         if not self._mqtt_topics:
             return self._sensor_data.copy()
         if initial:
             try:
-                await self.mqtt_service.async_verify_subscriptions(self._mqtt_topics)
+                await self.mqtt_service.async_verify_subscriptions(self._mqtt_topics, require_all=False)
             except (MQTTConnectionError, MQTTSubscriptionError) as err:
                 raise _MqttUnavailable(str(err)) from err
             return self._sensor_data.copy()
@@ -652,29 +660,33 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
     
     async def _setup_mqtt_topics(self) -> None:
         """Richtet MQTT-Topics ein."""
-        self._mqtt_sources = await _async_mqtt_sources(
-            self.config_service, self.selected_devices, self.selected_median_entities
+        sources = await _async_mqtt_sources(
+            self.config_service,
+            [device for device in self.selected_devices if device not in self._mqtt_sources],
+            [median for median in self.selected_median_entities if median not in self._mqtt_sources],
+            require_all=False,
         )
+        self._mqtt_sources.update(sources)
 
         self._mqtt_topics = list(dict.fromkeys(source.topic for source in self._mqtt_sources.values()))
+        if not self._mqtt_topics and (self.selected_devices or self.selected_median_entities):
+            raise MQTTSubscriptionError("Für die ausgewählten Messquellen sind keine MQTT-Topics verfügbar")
 
-    async def _subscribe_to_topics(self) -> None:
-        """Abonniert MQTT-Topics."""
-        try:
-            _LOGGER.debug("Abonniere MQTT-Topics")
-            
-            for topic in self._mqtt_topics:
-                _LOGGER.debug("Abonniere Topic: %s", topic)
+    async def _subscribe_to_topics(self, topics: list[str] | None = None) -> None:
+        """Merkt MQTT-Themen vor und abonniert sie bei bestehender Verbindung."""
+        first_error = None
+        for topic in self._mqtt_topics if topics is None else topics:
+            try:
                 await self.mqtt_service.subscribe(topic, self._mqtt_message_wrapper)
-            
-            _LOGGER.debug("%d MQTT-Abonnements vorgemerkt", len(self._mqtt_topics))
-
-        except (MQTTConnectionError, MQTTSubscriptionError):
-            raise
-            
-        except Exception as e:
-            await self.error_handler.handle_error(e, "Subscribe to Topics")
-            raise
+            except (MQTTConnectionError, MQTTSubscriptionError) as err:
+                first_error = first_error or err
+            except Exception as err:
+                await self.error_handler.handle_error(err, "Subscribe to Topics")
+                raise
+        if first_error is not None and not any(
+            self.mqtt_service.is_topic_active(topic) for topic in self._mqtt_topics
+        ):
+            raise first_error
     
     async def _mqtt_message_wrapper(self, topic: str, payload: Any) -> None:
         """Verarbeitet eine vom MQTT-Worker zugelassene Nachricht."""

@@ -312,7 +312,7 @@ async def test_hourly_parthe_status_uses_station_timeout_and_transport_state(has
     platform = _sensor_platform(hass, entry)
     try:
         assert await coordinator.async_start()
-        mqtt.async_verify_subscriptions.assert_awaited_once_with([topic])
+        mqtt.async_verify_subscriptions.assert_awaited_once_with([topic], require_all=False)
         assert coordinator.get_effective_stale_seconds(station) == 90 * 60
         await platform.async_add_entities([meta, level])
 

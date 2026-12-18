@@ -93,6 +93,23 @@ class _AccumulatingSelectionFlow(config_entries.ConfigEntryBaseFlow):
         self.sensor_singular_text = "Sensor"
         self.sensor_plural_text = "Sensoren"
 
+    async def _async_initialize_config_service(self) -> None:
+        if self.config_service is None:
+            self.config_service = ConfigService(self.hass)
+
+    def _init_existing_selection(self, entry: config_entries.ConfigEntry) -> list[str]:
+        settings = entry_settings(entry)
+        current_devices = list(settings.get(CONF_SELECTED_DEVICES, []))
+        self._init_selection_state(
+            current_devices,
+            list(settings.get(CONF_SELECTED_MEDIAN_ENTITIES, [])),
+            bool(settings.get(CONF_INCLUDE_DWD_POLLEN, False)),
+            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False)),
+            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False)),
+            bool(settings.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)),
+        )
+        return current_devices
+
     async def _load_devices(self, existing_ids: list[str] | None = None) -> None:
         assert self.config_service is not None
         ui_text = await self.config_service.get_ui_text()
@@ -279,9 +296,9 @@ class _AccumulatingSelectionFlow(config_entries.ConfigEntryBaseFlow):
             ),
         )
 
-    def _show_start_menu(self) -> config_entries.ConfigFlowResult:
+    def _show_start_menu(self, step_id: str) -> config_entries.ConfigFlowResult:
         return self.async_show_menu(
-            step_id="user",
+            step_id=step_id,
             menu_options=["search", "all_devices"],
         )
 
@@ -434,6 +451,17 @@ class _AccumulatingSelectionFlow(config_entries.ConfigEntryBaseFlow):
             CONF_INCLUDE_GEOBOX_BRANDIS: self.include_geobox_brandis,
         }
 
+    def _updated_entry_settings(
+        self,
+        entry: config_entries.ConfigEntry,
+        metadata: dict[str, dict[str, Any]],
+        selected_devices: list[str],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        selection = self._selection_options(selected_devices)
+        data = {key: value for key, value in entry.data.items() if key not in selection}
+        data[CONF_DEVICE_METADATA] = metadata
+        return data, {**entry.options, **selection}
+
 
 class ConfigFlow(
     _AccumulatingSelectionFlow,
@@ -460,6 +488,19 @@ class ConfigFlow(
 
         return await self._async_open_catalog(retry=False)
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        if self.config_service is not None:
+            return self._show_start_menu(config_entries.SOURCE_RECONFIGURE)
+
+        entry = self._get_reconfigure_entry()
+        self._init_existing_selection(entry)
+        await self._async_initialize_config_service()
+        assert self.config_service is not None
+        self.config_service.register_entry_data(dict(entry.data))
+        return await self._async_open_catalog(retry=False)
+
     async def async_step_retry_catalog(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
@@ -472,18 +513,23 @@ class ConfigFlow(
         try:
             if retry:
                 await self.config_service.async_get_catalog(force_refresh=True)
-            await self._load_devices()
+            await self._load_devices(sorted(self.selected_devices))
         except DeviceCatalogError:
-            await self._load_medians()
+            await self._load_existing_devices(sorted(self.selected_devices))
             return await self.async_step_catalog_unavailable()
 
-        return self._show_start_menu()
+        step_id = (
+            config_entries.SOURCE_RECONFIGURE
+            if self.source == config_entries.SOURCE_RECONFIGURE
+            else config_entries.SOURCE_USER
+        )
+        return self._show_start_menu(step_id)
 
     async def async_step_catalog_unavailable(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         choices = ["retry_catalog"]
-        if self.median_entities:
+        if self.devices or self.median_entities:
             choices.append("all_devices")
         return self.async_show_menu(step_id="catalog_unavailable", menu_options=choices)
 
@@ -511,6 +557,10 @@ class ConfigFlow(
             return self._show_device_selection_form(
                 set(self.devices), set(self.median_entities), errors={"base": error}
             )
+        if self.source == config_entries.SOURCE_RECONFIGURE:
+            entry = self._get_reconfigure_entry()
+            data, options = self._updated_entry_settings(entry, metadata, selected_devices)
+            return self.async_update_reload_and_abort(entry, data=data, options=options)
         return self.async_create_entry(
             title=NAME,
             data={CONF_DEVICE_METADATA: metadata},
@@ -547,10 +597,6 @@ class ConfigFlow(
                 error = error or _ERROR_MQTT_CONNECTION
         return error
 
-    async def _async_initialize_config_service(self) -> None:
-        if self.config_service is None:
-            self.config_service = ConfigService(self.hass)
-
     @staticmethod
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
@@ -584,17 +630,7 @@ class OptionsFlowHandler(
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        settings = entry_settings(self.config_entry)
-        current_devices = list(settings.get(CONF_SELECTED_DEVICES, []))
-        current_medians = list(settings.get(CONF_SELECTED_MEDIAN_ENTITIES, []))
-        self._init_selection_state(
-            current_devices,
-            current_medians,
-            bool(settings.get(CONF_INCLUDE_DWD_POLLEN, False)),
-            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BRANDIS, False)),
-            bool(settings.get(CONF_INCLUDE_DWD_PRECIPITATION_BELGERSHAIN, False)),
-            bool(settings.get(CONF_INCLUDE_GEOBOX_BRANDIS, False)),
-        )
+        current_devices = self._init_existing_selection(self.config_entry)
         await self._async_initialize_config_service()
         assert self.config_service is not None
         self.config_service.register_entry_data(dict(self.config_entry.data))
@@ -634,21 +670,14 @@ class OptionsFlowHandler(
                 errors={"base": ERROR_CANNOT_CONNECT},
             )
 
-        selection = self._selection_options(selected_devices)
         entry = self.config_entry
-        data = {key: value for key, value in entry.data.items() if key not in selection}
-        data[CONF_DEVICE_METADATA] = metadata
-        options = {**entry.options, **selection}
+        data, options = self._updated_entry_settings(entry, metadata, selected_devices)
 
         data_changed = self.hass.config_entries.async_update_entry(entry, data=data)
         if data_changed and options == entry.options:
             # Eine reine Cache-Aktualisierung löst keinen nativen Options-Reload aus.
             self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return self.async_create_entry(title="", data=options)
-
-    async def _async_initialize_config_service(self) -> None:
-        if self.config_service is None:
-            self.config_service = ConfigService(self.hass)
 
 
 def _matches_query(item: dict[str, Any], query: str) -> bool:

@@ -28,7 +28,7 @@ Du kannst neben einzelnen Messstellen auch [Mediane und Zusatzquellen](#integrat
 ## Was vorher installiert sein muss
 
 - Python 3.14.2 oder neuer
-- Home Assistant 2026.11.3 oder neuer
+- Home Assistant 2026.12.1 oder neuer
 - Internetverbindung
 
 ## Installation über den Home Assistant Marketplace
@@ -320,7 +320,7 @@ Der Marketplace zeigt neue Versionen unter **Einstellungen** → **Updates** an.
 
 Bei ortsfesten Messstellen stehen Breitengrad und Längengrad jetzt als Attribute der Diagnoseentität **Gerätestatus** zur Verfügung. Beim Update entfernt SensorBridge den bisherigen Standort-Tracker der Messstelle. Wähle für eine Kartenansicht den Gerätestatus der Messstelle aus. Automationen, die beim Betreten oder Verlassen einer Zone auslösen oder die Anwesenheit des alten Trackers prüfen, müssen überarbeitet werden. Der Gerätestatus beschreibt die Datenübertragung der Station.
 
-Zuletzt erfolgreich getestet mit Home Assistant 2026.12.0.
+Zuletzt erfolgreich getestet mit Home Assistant 2026.12.2.
 
 Bei manueller Installation den Ordner `custom_components/sensorbridge_partheland` vollständig durch den gleichnamigen Ordner der neuen Version ersetzen. Anschließend Home Assistant neu starten. Die Auswahl der Messstellen bleibt erhalten.
 

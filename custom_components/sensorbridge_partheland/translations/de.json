@@ -1,5 +1,17 @@
 {
   "exceptions": {
+    "invalid_local_configuration": {
+      "message": "Die lokale SensorBridge-Konfiguration ist ungültig."
+    },
+    "pending_runtime_cleanup": {
+      "message": "Ein fehlgeschlagener SensorBridge-Start konnte noch nicht vollständig beendet werden."
+    },
+    "previous_runtime_cleanup": {
+      "message": "Die bisherige SensorBridge-Instanz konnte nicht beendet werden."
+    },
+    "startup_retry": {
+      "message": "SensorBridge konnte keine Daten von den ausgewählten Quellen empfangen. Prüfe die Netzwerkverbindung und die Erreichbarkeit der Quellen."
+    },
     "translation_entry_not_loaded": {
       "message": "Für die Übersetzungsdiagnose muss ein SensorBridge-Eintrag geladen sein."
     },
@@ -16,9 +28,22 @@
       "message": "Die mitgelieferte deutsche Übersetzungsdatei konnte nicht gelesen oder ausgewertet werden: {reason}"
     }
   },
+  "issues": {
+    "legacy_trackers_removed": {
+      "title": "SensorBridge hat alte Standort-Tracker entfernt",
+      "description": "Prüfe deine Automatisierungen für Zonen und Anwesenheit. Wenn sie einen entfernten SensorBridge-Tracker verwenden, passe den Auslöser oder die Bedingung an. Die Koordinaten der Messstationen stehen in den Attributen ihres Gerätestatus."
+    }
+  },
   "config": {
     "step": {
       "user": {
+        "title": "Messquellen auswählen",
+        "menu_options": {
+          "search": "Messquelle suchen",
+          "all_devices": "Alle Messquellen anzeigen"
+        }
+      },
+      "reconfigure": {
         "title": "Messquellen auswählen",
         "menu_options": {
           "search": "Messquelle suchen",
@@ -29,7 +54,7 @@
         "title": "Messstellenkatalog nicht erreichbar",
         "menu_options": {
           "retry_catalog": "Katalog erneut laden",
-          "all_devices": "Verfügbare Mediane auswählen"
+          "all_devices": "Verfügbare Messquellen anzeigen"
         }
       },
       "search": {
@@ -96,6 +121,7 @@
       "validierungsfehler": "Fehler bei der Konfigurationsvalidierung"
     },
     "abort": {
+      "reconfigure_successful": "Die Auswahl der Messquellen wurde gespeichert.",
       "already_configured": "Integration ist bereits konfiguriert",
       "no_devices_available": "Keine Messquellen verfügbar",
       "single_instance_allowed": "Es ist nur eine Instanz der Integration erlaubt. Nutze 'Konfigurieren', um weitere Messquellen hinzuzufügen."

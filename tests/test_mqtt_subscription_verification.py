@@ -136,6 +136,56 @@ async def test_mqtt_verification_requires_broker_acknowledgements(
             client_socket.close()
 
 
+@pytest.mark.parametrize("reply_to_unavailable", [True, False], ids=["refused", "no-suback"])
+async def test_runtime_keeps_confirmed_topic_when_another_is_unavailable(
+    hass, mocker, reply_to_unavailable
+):
+    client_socket, broker_socket = socket.socketpair()
+    broker_socket.setblocking(False)
+    mocker.patch.object(Client, "_create_socket", return_value=client_socket)
+    mocker.patch.object(mqtt_service, "DEFAULT_TIMEOUT", 0.5)
+    service = MQTTService(
+        hass,
+        Mock(get_mqtt_config=AsyncMock(
+            return_value={"broker_url": "wss://mqtt.example.test/mqtt"}
+        )),
+        "partial-runtime",
+    )
+    for topic in _TOPICS:
+        await service.subscribe(topic, AsyncMock())
+    verification = asyncio.create_task(
+        service.async_verify_subscriptions(_TOPICS, require_all=False)
+    )
+
+    try:
+        packet_type, _ = await _read_packet(broker_socket)
+        assert packet_type == 0x10
+        await hass.loop.sock_sendall(broker_socket, b"\x20\x02\x00\x00")
+        mids = {}
+        for _ in _TOPICS:
+            packet_type, body = await _read_packet(broker_socket)
+            assert packet_type == 0x82
+            mids[body[4:-1].decode()] = body[:2]
+        assert set(mids) == set(_TOPICS)
+        if reply_to_unavailable:
+            await hass.loop.sock_sendall(broker_socket, b"\x90\x03" + mids[_TOPICS[0]] + b"\x80")
+        await hass.loop.sock_sendall(broker_socket, b"\x90\x03" + mids[_TOPICS[1]] + b"\x00")
+
+        await asyncio.wait_for(verification, 5)
+        assert not service.subscriptions_ready
+        assert not service.is_topic_active(_TOPICS[0])
+        assert service.is_topic_active(_TOPICS[1])
+    finally:
+        if not verification.done():
+            verification.cancel()
+            await asyncio.gather(verification, return_exceptions=True)
+        try:
+            await service.disconnect()
+        finally:
+            broker_socket.close()
+            client_socket.close()
+
+
 def test_topic_confirmation_survives_reconnect_but_not_unsubscribe(hass, mocker):
     service = MQTTService(hass, Mock(), "confirmation")
     topic = _TOPICS[0]
