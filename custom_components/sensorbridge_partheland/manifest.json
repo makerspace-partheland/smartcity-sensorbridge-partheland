@@ -14,5 +14,5 @@
     "paho-mqtt>=2.1.0"
   ],
   "single_config_entry": true,
-  "version": "1.6.4"
+  "version": "2.0.0"
 }
