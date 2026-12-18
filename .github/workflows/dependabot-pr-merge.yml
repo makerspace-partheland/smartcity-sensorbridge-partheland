@@ -102,6 +102,22 @@ jobs:
             select(.merged and .merged_by.login == "github-actions[bot]") | .merge_commit_sha
           ' <<< "$pull")
           [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]]
+          expected=$(jq -r '.changed_files // 0' <<< "$pull")
+          changed=$(gh api --paginate "$pr_endpoint/files?per_page=100" \
+            --jq '.[] | {status, filename} | @json') || changed=''
+          if [[ "$expected" =~ ^[1-9][0-9]*$ ]] &&
+             jq -se --argjson count "$expected" '
+               def independent:
+                 startswith(".github/workflows/") and
+                 . != ".github/workflows/ci.yml" and
+                 . != ".github/workflows/hacs-validate.yml" and
+                 . != ".github/workflows/submit-test-dependencies.yml";
+               length == $count and all(.[]; .status == "modified" and
+                 (.filename | independent))
+             ' <<< "$changed" >/dev/null; then
+            echo "Die geänderten Actions-Dateien betreffen den Main-CI-Lauf nicht."
+            exit 0
+          fi
           active_runs=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
             -f branch=main -f event=workflow_dispatch | jq --arg title "Dependabot-Prüfung $merge_sha" \
             '[.workflow_runs[] | select(.display_title == $title and .actor.login == "github-actions[bot]" and
