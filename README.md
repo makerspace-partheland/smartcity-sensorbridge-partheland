@@ -1,5 +1,7 @@
 # SmartCity SensorBridge Partheland
 
+[![Home-Assistant-Kompatibilität](https://github.com/makerspace-partheland/smartcity-sensorbridge-partheland/actions/workflows/post-merge-ha-test.yml/badge.svg?branch=main)](https://github.com/makerspace-partheland/smartcity-sensorbridge-partheland/actions/workflows/post-merge-ha-test.yml)
+
 ## Sensorwerte aus dem Partheland in Home Assistant
 
 Diese Custom Integration holt Umweltdaten aus dem SmartCity-Netzwerk Partheland in Home Assistant. So landen Messwerte lokaler Stationen im Dashboard und können auch für Automationen genutzt werden.

@@ -218,6 +218,7 @@ jobs:
           fi
           python -m pytest -v --tb=short --disable-warnings --strict-markers
           echo "tested_homeassistant_version=$INSTALLED_HOMEASSISTANT_VERSION" >> "$GITHUB_OUTPUT"
+          printf '### Home Assistant %s erfolgreich getestet\n' "$INSTALLED_HOMEASSISTANT_VERSION" >> "$GITHUB_STEP_SUMMARY"
           echo "Home Assistant $INSTALLED_HOMEASSISTANT_VERSION Kompatibilitätstest erfolgreich"
 
       - name: Installierte HA-Testabhängigkeiten erfassen
