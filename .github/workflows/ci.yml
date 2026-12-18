@@ -262,3 +262,47 @@ jobs:
           fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$tag" \
             --notes "Version $VERSION der SmartCity SensorBridge Partheland."
+
+      - name: Ältere stabile Releases entfernen
+        run: |
+          set -euo pipefail
+          current_tag="v$VERSION"
+          latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          if [[ "$latest_tag" != "$current_tag" ]]; then
+            echo "Die neue Version ist nicht als neuestes Release bestätigt."
+            exit 1
+          fi
+          current_release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$current_tag" \
+            --jq '{id,tag_name,published_at,draft,prerelease}')
+          current_id=$(jq -er --arg tag "$current_tag" \
+            'select(.tag_name == $tag and .draft == false and .prerelease == false) | .id' <<< "$current_release")
+          current_published=$(jq -er '.published_at | select(type == "string")' <<< "$current_release")
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cs 'add')
+          if ! jq -e --argjson id "$current_id" --arg tag "$current_tag" \
+            'map(select(.id == $id and .tag_name == $tag)) | length == 1' <<< "$releases" >/dev/null; then
+            echo "Das aktuelle Release fehlt in der veröffentlichten Liste."
+            exit 1
+          fi
+          newer=$(jq -r --argjson id "$current_id" --arg published "$current_published" '.[] |
+            select(.draft == false and .prerelease == false and .id != $id and
+              (.published_at == null or .published_at >= $published)) | .tag_name' <<< "$releases")
+          if [[ -n "$newer" ]]; then
+            echo "Ein weiteres stabiles Release ist inzwischen veröffentlicht worden: $newer"
+            exit 1
+          fi
+          old_releases=$(jq -r --argjson id "$current_id" --arg published "$current_published" '.[] |
+            select(.draft == false and .prerelease == false and .id != $id and .published_at < $published) |
+            [.id, .tag_name] | @tsv' <<< "$releases")
+          if [[ -n "$old_releases" ]]; then
+            while IFS=$'\t' read -r release_id release_tag; do
+              [[ "$release_id" =~ ^[0-9]+$ ]]
+              echo "Das ältere Release $release_tag wird entfernt."
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+            done <<< "$old_releases"
+          fi
+          remaining=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          if [[ "$remaining" != "$current_tag" ]]; then
+            echo "Die Release-Liste enthält nicht genau die aktuelle stabile Version."
+            exit 1
+          fi

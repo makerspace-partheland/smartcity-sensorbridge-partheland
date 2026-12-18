@@ -41,7 +41,7 @@ Du kannst neben einzelnen Messstellen auch [Mediane und Zusatzquellen](#integrat
 
 ## Manuelle Installation
 
-1. Lade auf der [Release-Seite](https://github.com/makerspace-partheland/smartcity-sensorbridge-partheland/releases) das Archiv **Source code (zip)** der gewünschten Version herunter und entpacke es.
+1. Lade auf der [Release-Seite](https://github.com/makerspace-partheland/smartcity-sensorbridge-partheland/releases) das Archiv **Source code (zip)** der aktuellen Version herunter und entpacke es.
 2. Öffne das Home-Assistant-Konfigurationsverzeichnis, in dem sich `configuration.yaml` befindet. Kopiere den Ordner `sensorbridge_partheland` aus dem Archiv in das Unterverzeichnis `custom_components`. Lege dieses bei Bedarf an. Anschließend befindet sich die Datei `manifest.json` unter `custom_components/sensorbridge_partheland/manifest.json`.
 3. Starte Home Assistant neu. Öffne **Einstellungen** → **Geräte & Dienste** → **Integration hinzufügen** und wähle **SmartCity SensorBridge Partheland**.
 
