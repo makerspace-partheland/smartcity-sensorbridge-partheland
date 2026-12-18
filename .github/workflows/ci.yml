@@ -134,18 +134,27 @@ jobs:
           version=$(jq -er '.version' "$manifest")
           previous=$(gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/$GITHUB_REPOSITORY/contents/$manifest?ref=$PREVIOUS_SHA" | jq -er '.version')
-          if [[ "$version" == "$previous" ]]; then
-            exit 0
-          fi
           stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          if [[ ! "$version" =~ $stable || ! "$previous" =~ $stable ||
+          if [[ ! "$version" =~ $stable || ! "$previous" =~ $stable ]]; then
+            echo "Die Manifestversion muss eine stabile Versionsnummer sein."
+            exit 1
+          fi
+          if [[ "$version" != "$previous" &&
                 $(printf '%s\n' "$previous" "$version" | sort -V | tail -1) != "$version" ]]; then
-            echo "Für ein Integrationsrelease ist eine höhere stabile Manifestversion erforderlich."
+            echo "Für ein neues Integrationsrelease ist eine höhere Manifestversion erforderlich."
             exit 1
           fi
           released_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
           if [[ ! "${released_tag#v}" =~ $stable || "$released_tag" != v* ]]; then
             echo "Die zuletzt veröffentlichte Integrationsversion ist ungültig."
+            exit 1
+          fi
+          # Ein nach einem Fehllauf noch unveröffentlichter Stand wird erneut geprüft.
+          if [[ "$version" == "$previous" && "$released_tag" == "v$version" ]]; then
+            exit 0
+          fi
+          if [[ $(printf '%s\n' "${released_tag#v}" "$version" | sort -V | tail -1) != "$version" ]]; then
+            echo "Die Manifestversion liegt unter dem neuesten Release."
             exit 1
           fi
           git fetch --no-tags --depth=1 origin "refs/tags/$released_tag"
