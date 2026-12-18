@@ -8,14 +8,16 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any, Dict, Iterable, List, Optional, Protocol
 
+from homeassistant.components.sensor import SensorDeviceClass
+
 
 class ConfigServiceProtocol(Protocol):
     """Protocol für Config Service Interface."""
-    
+
     async def load_config(self) -> Dict[str, Any]:
         """Lädt die Konfiguration asynchron."""
         ...
-    
+
     async def get_devices(self) -> Dict[str, Any]:
         """Gibt alle verfügbaren Geräte zurück."""
         ...
@@ -30,38 +32,74 @@ class ConfigServiceProtocol(Protocol):
         """Gibt Geräteinformationen aus API oder Config Entry zurück."""
         ...
 
+    async def is_catalog_sensor_excluded(
+        self, device: dict[str, Any], sensor_name: str
+    ) -> bool:
+        """Prüft, ob ein Katalogfeld nur technische Geräteinformation enthält."""
+        ...
+
     async def get_canonical_sensor_name(self, field_name: str) -> str:
         """Ordnet ein MQTT-Rohfeld dem API-Feldnamen zu."""
+        ...
+
+    async def get_mqtt_config(self) -> Dict[str, Any]:
+        """Gibt die MQTT-Konfiguration zurück."""
+        ...
+
+    async def get_parsing_config(self) -> Dict[str, Any]:
+        """Gibt die Parsing-Konfiguration zurück."""
+        ...
+
+    async def get_availability_config(self) -> Dict[str, Any]:
+        """Gibt die Verfügbarkeitskonfiguration zurück."""
+        ...
+
+    async def get_sensor_categories(self) -> Dict[str, List[str]]:
+        """Gibt die Sensor-Kategorien zurück."""
+        ...
+
+    async def get_field_mapping(self) -> Dict[str, Any]:
+        """Gibt die Feldzuordnung zurück."""
+        ...
+
+    async def get_icons(self) -> Dict[str, str]:
+        """Gibt die Icon-Zuordnung zurück."""
+        ...
+
+    async def get_device_class_mapping(
+        self,
+    ) -> Dict[str, SensorDeviceClass | None]:
+        """Gibt die Home-Assistant-Device-Classes zurück."""
         ...
 
     async def get_legacy_sensor_names(self, sensor_name: str) -> List[str]:
         """Gibt frühere Feldnamen für einen API-Feldnamen zurück."""
         ...
-    
+
     async def get_median_entities(self) -> List[Dict[str, Any]]:
         """Gibt alle Median-Entities zurück."""
         ...
-    
+
     async def get_median_by_id(self, median_id: str) -> Optional[Dict[str, Any]]:
         """Gibt eine spezifische Median-Entity nach ID zurück."""
         ...
-    
+
     async def validate_config(self) -> bool:
         """Validiert die Konfiguration."""
         ...
-    
+
     async def get_sensor_names(self) -> Dict[str, str]:
         """Gibt die Sensor-Namen-Übersetzungen zurück."""
         ...
-    
+
     async def get_device_categories(self) -> Dict[str, str]:
         """Gibt die Geräte-Kategorien-Übersetzungen zurück."""
         ...
-    
+
     async def get_ui_text(self) -> Dict[str, str]:
         """Gibt die UI-Texte zurück."""
         ...
-    
+
     async def get_error_messages(self) -> Dict[str, str]:
         """Gibt die Fehlermeldungen zurück."""
         ...
@@ -74,6 +112,12 @@ class MQTTServiceProtocol(Protocol):
         """Verbindet zum MQTT-Broker."""
         ...
     
+    async def async_verify_subscriptions(
+        self, expected_topics: list[str], *, require_all: bool = True
+    ) -> None:
+        """Prüft die Verbindung und die Bestätigung aller geforderten Topics."""
+        ...
+
     async def disconnect(self) -> None:
         """Trennt die MQTT-Verbindung."""
         ...
@@ -100,6 +144,14 @@ class MQTTServiceProtocol(Protocol):
     @property
     def subscriptions_ready(self) -> bool:
         """Gibt zurück, ob alle gewünschten Topics abonniert sind."""
+        ...
+
+    def is_topic_active(self, topic: str) -> bool:
+        """Gibt zurück, ob ein einzelnes Topic derzeit bestätigt ist."""
+        ...
+
+    def topic_confirmed_at(self, topic: str) -> float | None:
+        """Gibt den ersten bestätigten Zeitpunkt eines weiter vorgemerkten Topics zurück."""
         ...
 
 
@@ -139,12 +191,18 @@ class EntityFactoryProtocol(Protocol):
         """Gibt Sensor-Attribute zurück."""
         ...
 
+    async def create_entities_for_device(
+        self, device_id: str, sensor_data: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Erstellt Entitätsbeschreibungen für eine Messquelle."""
+        ...
+
 
 class CoordinatorProtocol(Protocol):
     """Protocol für Coordinator Interface."""
     
-    async def async_start(self) -> None:
-        """Startet den Coordinator ohne den Config Entry zu blockieren."""
+    async def async_start(self) -> bool:
+        """Meldet, ob die MQTT-Verbindungsprüfung beim Start erfolgreich war."""
         ...
     
     async def async_shutdown(self) -> None:

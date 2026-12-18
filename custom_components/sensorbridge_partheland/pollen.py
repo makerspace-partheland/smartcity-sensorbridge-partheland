@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientError, ClientTimeout
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
@@ -25,7 +16,8 @@ from .const import (
     DWD_POLLEN_URL,
 )
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .coordinator import DwdPollenCoordinator
 
 _REGION_ID = 80
 _PARTREGION_ID = 81
@@ -91,24 +83,11 @@ def parse_dwd_pollen(
     pollen = region["Pollen"]
     for species_key, dwd_key in POLLEN_SPECIES.items():
         forecast = pollen.get(dwd_key)
-        if not isinstance(forecast, dict):
-            raise PollenDataError(f"DWD-Pollenart fehlt: {dwd_key}")
-
         values: dict[str, str | None] = {}
         for period in ("today", "tomorrow", "dayafter_to"):
-            raw = forecast.get(period)
-            if not isinstance(raw, str):
-                raise PollenDataError(
-                    f"Ungültiger DWD-Pollenwert für {dwd_key}/{period}"
-                )
-            if raw == "-1":
-                values[period] = None
-            elif raw in _POLLEN_LEVELS:
-                values[period] = _POLLEN_LEVELS[raw]
-            else:
-                raise PollenDataError(
-                    f"Unbekannter DWD-Pollenwert für {dwd_key}/{period}: {raw}"
-                )
+            raw = forecast.get(period) if isinstance(forecast, dict) else None
+            raw = raw if isinstance(raw, str) else None
+            values[period] = _POLLEN_LEVELS.get(raw) if raw is not None else None
             values[f"{period}_raw"] = raw
         species[species_key] = values
 
@@ -128,35 +107,6 @@ def _parse_dwd_datetime(value: Any) -> datetime:
         raise PollenDataError("Ungültige DWD-Aktualisierungszeit") from err
 
 
-class DwdPollenCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Lädt die DWD-Pollenflugvorhersage unabhängig von MQTT."""
-
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            name="DWD Pollenflug Tiefland Sachsen",
-            update_interval=timedelta(hours=1),
-            config_entry=entry,
-            always_update=False,
-        )
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        try:
-            session = async_get_clientsession(self.hass)
-            async with session.get(
-                DWD_POLLEN_URL,
-                timeout=ClientTimeout(total=10),
-            ) as response:
-                response.raise_for_status()
-                payload = await response.json(content_type=None)
-            return parse_dwd_pollen(payload)
-        except (ClientError, TimeoutError, PollenDataError, ValueError) as err:
-            raise UpdateFailed(
-                f"DWD-Pollenflug konnte nicht geladen werden: {err}"
-            ) from err
-
-
 def create_pollen_entities(
     coordinator: DwdPollenCoordinator,
 ) -> list[DwdPollenSensor]:
@@ -165,7 +115,7 @@ def create_pollen_entities(
 
 
 class DwdPollenSensor(
-    CoordinatorEntity[DwdPollenCoordinator],
+    CoordinatorEntity["DwdPollenCoordinator"],
     SensorEntity,
 ):
     """Pollenflugvorhersage einer Art."""
@@ -173,7 +123,6 @@ class DwdPollenSensor(
     _attr_attribution = "Datenbasis: Deutscher Wetterdienst"
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_has_entity_name = True
-    _attr_icon = "mdi:flower-pollen"
     _attr_options = POLLEN_OPTIONS
 
     def __init__(
@@ -199,18 +148,30 @@ class DwdPollenSensor(
         data = self.coordinator.data
         if not data:
             return None
-        return data["species"][self._species_key]["today"]
+        species = data.get("species")
+        if not isinstance(species, dict):
+            return None
+        forecast = species.get(self._species_key)
+        if not isinstance(forecast, dict):
+            return None
+        value = forecast.get("today")
+        return value if isinstance(value, str) else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         data = self.coordinator.data
         if not data:
             return {}
-        forecast = data["species"][self._species_key]
+        species = data.get("species")
+        if not isinstance(species, dict):
+            return {}
+        forecast = species.get(self._species_key)
+        if not isinstance(forecast, dict):
+            return {}
         return {
-            "level_raw": forecast["today_raw"],
-            "tomorrow": forecast["tomorrow_raw"],
-            "day_after_tomorrow": forecast["dayafter_to_raw"],
-            "last_update": data["last_update"],
-            "next_update": data["next_update"],
+            "level_raw": forecast.get("today_raw"),
+            "tomorrow": forecast.get("tomorrow_raw"),
+            "day_after_tomorrow": forecast.get("dayafter_to_raw"),
+            "last_update": data.get("last_update"),
+            "next_update": data.get("next_update"),
         }

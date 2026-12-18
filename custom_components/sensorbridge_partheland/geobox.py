@@ -4,33 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-import logging
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientError, ClientTimeout
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
+    EntityCategory,
     PERCENTAGE,
     UnitOfPrecipitationDepth,
     UnitOfSpeed,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.entity import EntityCategory
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
@@ -38,16 +29,13 @@ from .const import (
     GEOBOX_BRANDIS_URL,
 )
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .coordinator import GeoBoxBrandisCoordinator
 
 _BERLIN = ZoneInfo("Europe/Berlin")
-_STATION_ID = "01038"
+GEOBOX_BRANDIS_STATION_ID = "01038"
 _STALE_AFTER = timedelta(hours=3)
 _FUTURE_TOLERANCE = timedelta(minutes=15)
-_OUT_FIELDS = (
-    "de_id,de_label,de_lng,de_lat,de_datetime,de_ta200,de_prec,"
-    "de_prec_sum,de_rh200,de_gr200,de_wv200"
-)
 
 
 class GeoBoxDataError(ValueError):
@@ -73,7 +61,7 @@ def parse_geobox_brandis(
     )
     if (
         not isinstance(attributes, dict)
-        or attributes.get("de_id") != _STATION_ID
+        or attributes.get("de_id") != GEOBOX_BRANDIS_STATION_ID
     ):
         raise GeoBoxDataError("GeoBox-Station 01038 fehlt")
 
@@ -85,14 +73,11 @@ def parse_geobox_brandis(
     if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
         raise GeoBoxDataError("GeoBox-Koordinaten sind ungültig")
 
-    raw_timestamp = attributes.get("de_datetime")
-    if (
-        isinstance(raw_timestamp, bool)
-        or not isinstance(raw_timestamp, (int, float))
-        or not math.isfinite(raw_timestamp)
-    ):
-        raise GeoBoxDataError("GeoBox-Messzeit fehlt")
-    measurement_time = datetime.fromtimestamp(raw_timestamp / 1000, tz=UTC)
+    raw_timestamp = _required_number(attributes.get("de_datetime"), "Messzeit")
+    try:
+        measurement_time = datetime.fromtimestamp(raw_timestamp / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError) as err:
+        raise GeoBoxDataError("GeoBox-Messzeit ist ungültig") from err
     current = now or datetime.now(UTC)
     if current.tzinfo is None:
         raise GeoBoxDataError("Aktuelle Zeit benötigt eine Zeitzone")
@@ -112,34 +97,34 @@ def parse_geobox_brandis(
 
     values = {
         "air_temperature": _optional_number(
-            attributes.get("de_ta200"), "Lufttemperatur"
+            attributes.get("de_ta200")
         ),
         "precipitation_last_hour": _optional_nonnegative(
-            attributes.get("de_prec"), "Niederschlag letzte Stunde"
+            attributes.get("de_prec")
         ),
         "precipitation_today": (
             _optional_nonnegative(
-                attributes.get("de_prec_sum"), "Tagesniederschlag"
+                attributes.get("de_prec_sum")
             )
             if same_local_day
             else None
         ),
         "relative_humidity": _optional_number(
-            attributes.get("de_rh200"), "Relative Luftfeuchte"
+            attributes.get("de_rh200")
         ),
         "solar_radiation_last_hour": _optional_nonnegative(
-            attributes.get("de_gr200"), "Globalstrahlung letzte Stunde"
+            attributes.get("de_gr200")
         ),
         "wind_speed": _optional_nonnegative(
-            attributes.get("de_wv200"), "Windgeschwindigkeit"
+            attributes.get("de_wv200")
         ),
     }
     humidity = values["relative_humidity"]
     if humidity is not None and not 0 <= humidity <= 100:
-        raise GeoBoxDataError("GeoBox-Luftfeuchte ist ungültig")
+        values["relative_humidity"] = None
 
     return {
-        "station_id": _STATION_ID,
+        "station_id": GEOBOX_BRANDIS_STATION_ID,
         "label": label.strip(),
         "latitude": latitude,
         "longitude": longitude,
@@ -150,82 +135,31 @@ def parse_geobox_brandis(
 
 
 def _required_number(value: Any, label: str) -> float:
-    parsed = _optional_number(value, label)
+    parsed = _optional_number(value)
     if parsed is None:
         raise GeoBoxDataError(f"GeoBox-{label} fehlt")
     return parsed
 
 
-def _optional_number(value: Any, label: str) -> float | None:
+def _optional_number(value: Any) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise GeoBoxDataError(f"GeoBox-{label} ist ungültig")
-    parsed = float(value)
+        return None
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return None
     if not math.isfinite(parsed):
-        raise GeoBoxDataError(f"GeoBox-{label} ist ungültig")
+        return None
     return parsed
 
 
-def _optional_nonnegative(value: Any, label: str) -> float | None:
-    parsed = _optional_number(value, label)
+def _optional_nonnegative(value: Any) -> float | None:
+    parsed = _optional_number(value)
     if parsed is not None and parsed < 0:
-        raise GeoBoxDataError(f"GeoBox-{label} ist ungültig")
+        return None
     return parsed
-
-
-class GeoBoxBrandisCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Lädt die öffentliche GeoBox-Station Brandis unabhängig von MQTT."""
-
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            name="GeoBox Agrarwetter Brandis",
-            update_interval=timedelta(minutes=15),
-            config_entry=entry,
-            always_update=False,
-        )
-        self._etag: str | None = None
-        self._payload: Any = None
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        headers = {"If-None-Match": self._etag} if self._etag else {}
-        try:
-            session = async_get_clientsession(self.hass)
-            async with session.get(
-                GEOBOX_BRANDIS_URL,
-                headers=headers,
-                params={
-                    "where": f"de_id='{_STATION_ID}'",
-                    "outFields": _OUT_FIELDS,
-                    "returnGeometry": "false",
-                    "f": "json",
-                },
-                timeout=ClientTimeout(total=15),
-            ) as response:
-                if response.status == 304:
-                    if self._payload is None:
-                        raise GeoBoxDataError(
-                            "GeoBox-Antwort 304 ohne Cache"
-                        )
-                    return parse_geobox_brandis(self._payload)
-                response.raise_for_status()
-                payload = await response.json(content_type=None)
-                etag = response.headers.get("ETag")
-            parsed = parse_geobox_brandis(payload)
-            self._payload = payload
-            self._etag = etag
-            return parsed
-        except (
-            ClientError,
-            TimeoutError,
-            GeoBoxDataError,
-            ValueError,
-        ) as err:
-            raise UpdateFailed(
-                f"GeoBox-Station Brandis konnte nicht geladen werden: {err}"
-            ) from err
 
 
 @dataclass(frozen=True)
@@ -293,7 +227,7 @@ def create_geobox_entities(
 
 
 class GeoBoxBrandisSensor(
-    CoordinatorEntity[GeoBoxBrandisCoordinator],
+    CoordinatorEntity["GeoBoxBrandisCoordinator"],
     SensorEntity,
 ):
     """Messwert der öffentlichen GeoBox-Station Brandis."""
@@ -334,12 +268,19 @@ class GeoBoxBrandisSensor(
         if not data:
             return None
         if self._description.key == "measurement_time":
-            return data["measurement_time"]
-        return data["values"].get(self._description.key)
+            value = data.get("measurement_time")
+            return value if isinstance(value, datetime) else None
+        values = data.get("values")
+        if not isinstance(values, dict):
+            return None
+        value = values.get(self._description.key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
 
     @property
     def available(self) -> bool:
-        return super().available and self.native_value is not None
+        return super().available and bool(self.coordinator.data)
 
     @property
     def last_reset(self) -> datetime | None:
@@ -348,4 +289,5 @@ class GeoBoxBrandisSensor(
             or not self.coordinator.data
         ):
             return None
-        return self.coordinator.data["last_reset"]
+        last_reset = self.coordinator.data.get("last_reset")
+        return last_reset if isinstance(last_reset, datetime) else None

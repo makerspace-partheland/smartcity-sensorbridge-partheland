@@ -6,7 +6,8 @@ Zeigt MQTT-Connect/Disconnect-Ereignisse im Home Assistant Logbuch an.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from collections.abc import Callable
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.components.logbook import LOGBOOK_ENTRY_MESSAGE, LOGBOOK_ENTRY_NAME
@@ -20,21 +21,21 @@ from .const import (
 )
 
 
-def _describe_mqtt_connected(event: Any) -> Dict[str, Any]:
+def _describe_mqtt_connected(event: Any) -> dict[str, Any]:
     return {
         LOGBOOK_ENTRY_NAME: NAME,
         LOGBOOK_ENTRY_MESSAGE: "MQTT verbunden",
     }
 
 
-def _describe_mqtt_disconnected(event: Any) -> Dict[str, Any]:
+def _describe_mqtt_disconnected(event: Any) -> dict[str, Any]:
     return {
         LOGBOOK_ENTRY_NAME: NAME,
         LOGBOOK_ENTRY_MESSAGE: "MQTT-Verbindung verloren",
     }
 
 
-def _describe_data_received(event: Any) -> Dict[str, Any]:
+def _describe_data_received(event: Any) -> dict[str, Any]:
     data = getattr(event, "data", {}) or {}
     device_id = data.get("device_id", "unbekanntes Gerät")
     cnt = data.get("entity_count")
@@ -49,7 +50,12 @@ def _describe_data_received(event: Any) -> Dict[str, Any]:
     return result
 
 
-def async_describe_events(hass: HomeAssistant, async_describe_event) -> None:
+def async_describe_events(
+    hass: HomeAssistant,
+    async_describe_event: Callable[
+        [str, str, Callable[[Any], dict[str, Any]]], None
+    ],
+) -> None:
     """Registriert Logbuch-Beschreibungen für Domain-Events."""
     async_describe_event(DOMAIN, EVENT_MQTT_CONNECTED, _describe_mqtt_connected)
     async_describe_event(DOMAIN, EVENT_MQTT_DISCONNECTED, _describe_mqtt_disconnected)

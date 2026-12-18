@@ -5,32 +5,24 @@ from __future__ import annotations
 import csv
 from datetime import UTC, datetime, timedelta
 from io import BytesIO, TextIOWrapper
-import logging
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientError, ClientTimeout
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfPrecipitationDepth
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, DWD_PRECIPITATION_STATIONS
 
-_LOGGER = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from .coordinator import DwdPrecipitationCoordinator
 
 _BERLIN = ZoneInfo("Europe/Berlin")
 _MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
@@ -80,7 +72,7 @@ def parse_dwd_precipitation(
                     raise PrecipitationDataError(
                         "DWD-Niederschlagsdatei ist entpackt zu groß"
                     )
-                rows = _read_rows(member_data, station_id)
+                rows, invalid_timestamps = _read_rows(member_data, station_id)
     except (BadZipFile, OSError, UnicodeError, csv.Error) as err:
         raise PrecipitationDataError(
             "DWD-Niederschlagsarchiv konnte nicht gelesen werden"
@@ -93,15 +85,27 @@ def parse_dwd_precipitation(
     if current.tzinfo is None:
         raise PrecipitationDataError("Aktuelle Zeit benötigt eine Zeitzone")
     latest_time = rows[-1][0]
+    if invalid_timestamps:
+        latest_time = max(latest_time, max(invalid_timestamps))
     if current.astimezone(UTC) - latest_time > _STALE_AFTER:
         raise PrecipitationDataError("DWD-Niederschlagsdaten sind veraltet")
     if latest_time > current.astimezone(UTC):
         raise PrecipitationDataError("DWD-Niederschlagsdaten liegen in der Zukunft")
 
-    last_hour_rows = rows[-12:]
+    last_hour_start = latest_time - timedelta(minutes=55)
+    last_hour_rows = [
+        row for row in rows if last_hour_start <= row[0] <= latest_time
+    ]
     last_hour = (
         round(sum(value for _, value in last_hour_rows), 2)
-        if len(last_hour_rows) == 12 and _is_contiguous(last_hour_rows)
+        if (
+            len(last_hour_rows) == 12
+            and _is_contiguous(last_hour_rows)
+            and not any(
+                last_hour_start <= timestamp <= latest_time
+                for timestamp in invalid_timestamps
+            )
+        )
         else None
     )
 
@@ -115,6 +119,7 @@ def parse_dwd_precipitation(
             today_rows
             and today_rows[0][0] == midnight_utc + _INTERVAL
             and _is_contiguous(today_rows)
+            and not any(timestamp > midnight_utc for timestamp in invalid_timestamps)
         )
         else None
     )
@@ -127,7 +132,9 @@ def parse_dwd_precipitation(
     }
 
 
-def _read_rows(raw: bytes, station_id: str) -> list[tuple[datetime, float]]:
+def _read_rows(
+    raw: bytes, station_id: str
+) -> tuple[list[tuple[datetime, float]], set[datetime]]:
     text = TextIOWrapper(BytesIO(raw), encoding="utf-8-sig", newline="")
     reader = csv.DictReader(text, delimiter=";")
     expected = {
@@ -143,25 +150,32 @@ def _read_rows(raw: bytes, station_id: str) -> list[tuple[datetime, float]]:
         raise PrecipitationDataError("DWD-Niederschlagsdatei hat unerwartete Spalten")
 
     rows: list[tuple[datetime, float]] = []
+    invalid_timestamps: set[datetime] = set()
     for row in reader:
-        if row["STATIONS_ID"].strip().lstrip("0") != station_id.lstrip("0"):
+        station = row.get("STATIONS_ID")
+        if (
+            not isinstance(station, str)
+            or station.strip().lstrip("0") != station_id.lstrip("0")
+        ):
+            continue
+        try:
+            timestamp = datetime.strptime(
+                str(row["MESS_DATUM"]).strip(), "%Y%m%d%H%M"
+            ).replace(tzinfo=UTC)
+        except (KeyError, TypeError, ValueError):
             continue
         try:
             count = int(row["RS_COUNT_05"])
             value = float(row["RS_05"])
-            timestamp = datetime.strptime(
-                row["MESS_DATUM"].strip(), "%Y%m%d%H%M"
-            ).replace(tzinfo=UTC)
-        except (TypeError, ValueError) as err:
-            raise PrecipitationDataError(
-                "DWD-Niederschlagsdatei enthält ungültige Messwerte"
-            ) from err
+        except (KeyError, TypeError, ValueError):
+            invalid_timestamps.add(timestamp)
+            continue
         if count != 5 or value == -999:
+            invalid_timestamps.add(timestamp)
             continue
         if value < 0 or not math.isfinite(value):
-            raise PrecipitationDataError(
-                "DWD-Niederschlagsdatei enthält ungültige Niederschlagswerte"
-            )
+            invalid_timestamps.add(timestamp)
+            continue
         rows.append((timestamp, value))
 
     rows.sort(key=lambda item: item[0])
@@ -169,7 +183,7 @@ def _read_rows(raw: bytes, station_id: str) -> list[tuple[datetime, float]]:
         raise PrecipitationDataError(
             "DWD-Niederschlagsdatei enthält doppelte Zeitstempel"
         )
-    return rows
+    return rows, invalid_timestamps
 
 
 def _is_contiguous(rows: list[tuple[datetime, float]]) -> bool:
@@ -179,69 +193,7 @@ def _is_contiguous(rows: list[tuple[datetime, float]]) -> bool:
     )
 
 
-class DwdPrecipitationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Lädt eine feste DWD-Niederschlagsstation unabhängig von MQTT."""
-
-    def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, station_id: str
-    ) -> None:
-        station = DWD_PRECIPITATION_STATIONS[station_id]
-        super().__init__(
-            hass,
-            _LOGGER,
-            name=f"DWD Niederschlag {station['name']}",
-            update_interval=timedelta(minutes=15),
-            config_entry=entry,
-            always_update=False,
-        )
-        self.station_id = station_id
-        self._url = station["url"]
-        self._etag: str | None = None
-        self._last_modified: str | None = None
-        self._archive: bytes | None = None
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        headers = {}
-        if self._etag:
-            headers["If-None-Match"] = self._etag
-        if self._last_modified:
-            headers["If-Modified-Since"] = self._last_modified
-        try:
-            session = async_get_clientsession(self.hass)
-            async with session.get(
-                self._url,
-                headers=headers,
-                timeout=ClientTimeout(total=15),
-            ) as response:
-                if response.status == 304 and self._archive is not None:
-                    return await self.hass.async_add_executor_job(
-                        parse_dwd_precipitation,
-                        self._archive,
-                        self.station_id,
-                    )
-                response.raise_for_status()
-                archive = await _async_read_limited(response)
-                etag = response.headers.get("ETag")
-                last_modified = response.headers.get("Last-Modified")
-            parsed = await self.hass.async_add_executor_job(
-                parse_dwd_precipitation, archive, self.station_id
-            )
-            self._archive = archive
-            self._etag = etag
-            self._last_modified = last_modified
-            return parsed
-        except (
-            ClientError,
-            TimeoutError,
-            PrecipitationDataError,
-            ValueError,
-        ) as err:
-            raise UpdateFailed(
-                f"DWD-Niederschlag {self.station_id} konnte nicht geladen werden: {err}"
-            ) from err
-
-
-async def _async_read_limited(response: Any) -> bytes:
+async def async_read_precipitation_archive(response: Any) -> bytes:
     content_length = response.content_length
     if content_length is not None and content_length > _MAX_DOWNLOAD_BYTES:
         raise PrecipitationDataError("DWD-Niederschlagsdatei ist zu groß")
@@ -264,7 +216,7 @@ def create_precipitation_entities(
 
 
 class DwdPrecipitationSensor(
-    CoordinatorEntity[DwdPrecipitationCoordinator],
+    CoordinatorEntity["DwdPrecipitationCoordinator"],
     SensorEntity,
 ):
     """Niederschlagssumme einer festen DWD-Station."""
@@ -306,17 +258,14 @@ class DwdPrecipitationSensor(
 
     @property
     def available(self) -> bool:
-        return (
-            super().available
-            and bool(self.coordinator.data)
-            and self.coordinator.data.get(self._period) is not None
-        )
+        return super().available and bool(self.coordinator.data)
 
     @property
     def last_reset(self) -> datetime | None:
         if self._period != "today" or not self.coordinator.data:
             return None
-        return self.coordinator.data["last_reset"]
+        last_reset = self.coordinator.data.get("last_reset")
+        return last_reset if isinstance(last_reset, datetime) else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

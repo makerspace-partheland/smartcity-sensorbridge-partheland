@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from json import JSONDecodeError
 
 import pytest
+from aiohttp import ClientConnectionError
 
 from custom_components.sensorbridge_partheland.api_client import (
     DeviceCatalogClient,
@@ -136,6 +138,79 @@ async def test_catalog_rejects_http_errors():
 
     with pytest.raises(DeviceCatalogError, match="HTTP 503"):
         await DeviceCatalogClient(session).async_get_devices()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ClientConnectionError("Verbindung unterbrochen"), TimeoutError(), JSONDecodeError("JSON", "{", 1)],
+    ids=["connection", "timeout", "invalid-json"],
+)
+async def test_catalog_preserves_cause_of_request_and_decoding_errors(mocker, error):
+    response = FakeResponse({})
+    session = FakeSession(response)
+    if isinstance(error, JSONDecodeError):
+        mocker.patch.object(response, "json", side_effect=error)
+    else:
+        mocker.patch.object(session, "get", side_effect=error)
+
+    with pytest.raises(DeviceCatalogError, match="konnte nicht geladen werden") as caught:
+        await DeviceCatalogClient(session).async_get_devices()
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ([], "kein gültiges GeoJSON"),
+        ({"type": "Feature", "features": []}, "kein gültiges GeoJSON"),
+        ({"type": "FeatureCollection"}, "keine Feature-Liste"),
+        ({"type": "FeatureCollection", "features": {}}, "keine Feature-Liste"),
+        ({"type": "FeatureCollection", "features": []}, "keine nutzbaren Geräte"),
+        ({"type": "FeatureCollection", "features": [{"properties": {}}]}, "keine nutzbaren Geräte"),
+    ],
+)
+async def test_catalog_rejects_unusable_responses(payload, message):
+    client = DeviceCatalogClient(FakeSession(FakeResponse(payload)))
+    with pytest.raises(DeviceCatalogError, match=message):
+        await client.async_get_devices()
+
+
+async def test_catalog_keeps_valid_measurements_among_malformed_entries():
+    payload = {
+        "type": "FeatureCollection",
+        "features": [
+            None,
+            {"properties": None},
+            {"properties": {"type": "SenseBoxDevice", "attributes": None}},
+            {"properties": {"type": "SenseBoxDevice", "attributes": {}}},
+            {"properties": {"type": "UnknownDevice", "attributes": {"measurement": "unknown"}}},
+            {
+                "properties": {
+                    "type": "WaterLevelDevice",
+                    "attributes": {"measurement": "LDDS75_Naunhof_1"},
+                    "measurements": {"": {"unit": "CEL"}, "water_level": {"unit": "MMT"}},
+                }
+            },
+        ],
+    }
+    devices = await DeviceCatalogClient(FakeSession(FakeResponse(payload))).async_get_devices()
+
+    assert [device["id"] for device in devices] == ["LDDS75_Naunhof_1"]
+    assert devices[0]["sensors"] == ["water_level"]
+    assert devices[0]["sensor_metadata"] == {"water_level": {"unit": "MMT"}}
+
+
+def test_selection_filter_requires_timezone_for_reference_time():
+    with pytest.raises(ValueError, match="Zeitzone"):
+        filter_selection_candidates([], now_utc=datetime(2026, 7, 22, 15))
+
+
+def test_selection_filter_keeps_naive_timestamp_only_for_existing_station():
+    now = datetime(2026, 7, 22, 15, tzinfo=UTC)
+    station = {"id": "station", "last_seen": "2026-07-22T14:00:00"}
+
+    assert filter_selection_candidates([station], now_utc=now) == []
+    assert filter_selection_candidates([station], existing_ids=["station"], now_utc=now) == [station]
 
 
 def test_selection_filter_uses_raw_operationalstatus_and_recent_last_seen():

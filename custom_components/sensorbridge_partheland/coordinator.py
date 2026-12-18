@@ -6,20 +6,39 @@ HA 2025 Compliant - Reine Orchestrierung
 from __future__ import annotations
 
 import logging
+import math
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
+from aiohttp import ClientError, ClientTimeout
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.debounce import Debouncer
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .mqtt_service import MQTTConnectionError, MQTTSubscriptionError
+from .runtime import availability_log_state, entry_settings
 from .const import (
     DEFAULT_SCAN_INTERVAL,
+    DWD_POLLEN_SOURCE,
+    DWD_POLLEN_URL,
+    DWD_PRECIPITATION_STATIONS,
+    GEOBOX_BRANDIS_URL,
+    GEOBOX_BRANDIS_SOURCE,
     EVENT_MQTT_CONNECTED,
     EVENT_MQTT_DISCONNECTED,
     EVENT_SENSOR_DATA_RECEIVED,
+)
+from .geobox import GEOBOX_BRANDIS_STATION_ID, GeoBoxDataError, parse_geobox_brandis
+from .pollen import PollenDataError, parse_dwd_pollen
+from .precipitation import (
+    PrecipitationDataError,
+    async_read_precipitation_archive,
+    parse_dwd_precipitation,
 )
 from .interfaces import (
     ConfigServiceProtocol,
@@ -31,6 +50,77 @@ from .interfaces import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_GEOBOX_OUT_FIELDS = (
+    "de_id,de_label,de_lng,de_lat,de_datetime,de_ta200,de_prec,"
+    "de_prec_sum,de_rh200,de_gr200,de_wv200"
+)
+_MQTT_STATE_STORE_VERSION = 1
+_MQTT_STATE_SAVE_DELAY = 30
+
+
+class _MqttUnavailable(UpdateFailed):
+    """Der MQTT-Empfang ist unterbrochen oder ein Abonnement fehlt."""
+
+
+@dataclass(frozen=True)
+class _MqttSource:
+    topic: str
+    name: str
+    device_type: str
+
+
+async def async_selected_topics(
+    config_service: ConfigServiceProtocol,
+    selected_devices: list[str],
+    selected_medians: list[str],
+) -> list[str]:
+    """Ermittelt für jede gewählte Quelle das zu bestätigende MQTT-Topic."""
+    sources = await _async_mqtt_sources(config_service, selected_devices, selected_medians)
+    return list(dict.fromkeys(source.topic for source in sources.values()))
+
+
+async def _async_mqtt_sources(
+    config_service: ConfigServiceProtocol,
+    selected_devices: list[str],
+    selected_medians: list[str],
+    *,
+    require_all: bool = True,
+) -> dict[str, _MqttSource]:
+    """Ordnet jeder ausgewählten Messstelle und jedem Median das MQTT-Topic zu."""
+    sources: dict[str, _MqttSource] = {}
+    for device_id in selected_devices:
+        device = await config_service.get_device_by_id(device_id) or {}
+        topic = device.get("topic_pattern")
+        if not isinstance(topic, str) or not topic or "+" in topic or "#" in topic:
+            if require_all:
+                raise MQTTSubscriptionError(f"Kein konkretes MQTT-Topic für Messstelle {device_id}")
+            continue
+        name = device.get("name")
+        device_type = device.get("type")
+        sources[device_id] = _MqttSource(
+            topic,
+            name if isinstance(name, str) and name else device_id,
+            device_type if isinstance(device_type, str) else "",
+        )
+
+    if selected_medians:
+        medians = {
+            median["id"]: median
+            for median in await config_service.get_median_entities()
+            if isinstance(median, dict) and "id" in median
+        }
+        for median_id in selected_medians:
+            median = medians.get(median_id, {})
+            topic = median.get("topic_pattern")
+            if not isinstance(topic, str) or not topic or "+" in topic or "#" in topic:
+                if require_all:
+                    raise MQTTSubscriptionError(f"Kein konkretes MQTT-Topic für Median {median_id}")
+                continue
+            name = median.get("name")
+            sources[median_id] = _MqttSource(
+                topic, name if isinstance(name, str) and name else median_id, "median"
+            )
+    return sources
 
 
 class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
@@ -66,14 +156,25 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         self.error_handler = error_handler
         
         # Konfiguration
-        self.selected_devices: List[str] = entry.data.get("selected_devices", [])
-        self.selected_median_entities: List[str] = entry.data.get("selected_median_entities", [])
+        settings = entry_settings(entry)
+        self.selected_devices: List[str] = settings.get("selected_devices", [])
+        self.selected_median_entities: List[str] = settings.get("selected_median_entities", [])
         
         # Daten-Storage
         self._sensor_data: Dict[str, Dict[str, Any]] = {}
         self._entities: Dict[str, Dict[str, Any]] = {}
+        self._mqtt_sources: dict[str, _MqttSource] = {}
+        self._logged_outages = availability_log_state(hass, entry.entry_id)
         self._mqtt_topics: List[str] = []
         self._device_last_seen: Dict[str, float] = {}
+        self._device_received_at: Dict[str, float] = {}
+        self._mqtt_state_store = Store[dict[str, Any]](
+            hass,
+            _MQTT_STATE_STORE_VERSION,
+            f"{self.entry.domain}.{entry.entry_id}.mqtt_state",
+        )
+        self._mqtt_state_dirty = False
+        self._mqtt_state_save_scheduled = False
         self._stale_after_seconds: int = 300
         self._default_stale_seconds: int = 300
         self._per_type_stale: Dict[str, int] = {}
@@ -85,18 +186,18 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         
         _LOGGER.debug("Coordinator initialisiert für %d Geräte", len(self.selected_devices))
     
-    async def async_start(self) -> None:
-        """Startet den Coordinator, auch wenn MQTT zunächst nicht erreichbar ist."""
+    async def async_start(self) -> bool:
+        """Startet den Koordinator und meldet das Ergebnis der ersten Verbindungsprüfung."""
         try:
             _LOGGER.debug("Starte Coordinator")
             
-            # MQTT-Topics bestimmen
-            await self._setup_mqtt_topics()
+            topic_error = None
+            try:
+                await self._setup_mqtt_topics()
+                await self._subscribe_to_topics()
+            except MQTTSubscriptionError as err:
+                topic_error = UpdateFailed(str(err))
 
-            # Gewünschte Topics vor dem Verbindungsversuch registrieren, damit
-            # ein späterer Connect sie ohne Config-Entry-Reload abonnieren kann.
-            await self._subscribe_to_topics()
-            
             # Stale-Threshold anhand Keepalive konfigurieren (mind. 300s)
             try:
                 mqtt_conf = await self.config_service.get_mqtt_config()
@@ -122,6 +223,8 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 self._per_type_stale = {}
                 self._per_device_stale = {}
 
+            await self._async_restore_mqtt_state()
+
             # Auf MQTT Connect/Disconnect Events reagieren, um UI-Update zu triggern
             if not self._mqtt_unsubs:
                 self._mqtt_unsubs.append(
@@ -137,13 +240,16 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 )
 
             try:
+                if topic_error is not None:
+                    raise topic_error
                 data = await self._async_update_data(initial=True)
             except UpdateFailed as err:
                 self.async_set_update_error(err)
-            else:
-                self.async_set_updated_data(data)
-            
+                return False
+
+            self.async_set_updated_data(data)
             _LOGGER.info("Coordinator gestartet")
+            return True
         except Exception as err:
             await self.error_handler.handle_error(
                 err, "Coordinator Start"
@@ -187,6 +293,11 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 remaining_unsubs.append(unsub)
         self._mqtt_unsubs = remaining_unsubs
 
+        try:
+            await self._async_save_mqtt_state()
+        except Exception as err:
+            errors.append(err)
+
         if errors:
             shutdown_error = RuntimeError(
                 f"Coordinator-Shutdown unvollständig ({len(errors)} Fehler)"
@@ -207,10 +318,23 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
             _LOGGER.debug("Aktualisiere Sensordaten für Gerät %s", device_id)
             
             # Daten speichern
-            self._sensor_data[device_id] = sensor_data
+            self._sensor_data[device_id] = dict(sensor_data)
 
             # Last seen aktualisieren (monotonic, robust gegen Zeitänderungen)
             self._device_last_seen[device_id] = time.monotonic()
+            self._device_received_at[device_id] = time.time()
+            if (
+                device_id in self._logged_outages.mqtt_sources
+                and not self._logged_outages.broker_unavailable
+            ):
+                self._log_source_availability(device_id)
+            self._mqtt_state_dirty = True
+            if not self._mqtt_state_save_scheduled:
+                self._mqtt_state_save_scheduled = True
+                self._mqtt_state_store.async_delay_save(
+                    self._serialize_mqtt_state,
+                    _MQTT_STATE_SAVE_DELAY,
+                )
             
             # Entities erstellen/aktualisieren
             entities = await self.entity_factory.create_entities_for_device(device_id, sensor_data)
@@ -229,8 +353,11 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 },
             )
             
-            # Coordinator-Daten aktualisieren
-            self.async_set_updated_data(self._sensor_data)
+            # Auch bei häufigen Meldungen müssen die Fristen stiller Quellen geprüft werden.
+            if self.last_update_success:
+                self.async_update_listeners()
+            else:
+                self.async_set_updated_data(self._sensor_data)
             
         except Exception as e:
             await self.error_handler.handle_error(e, f"Update Sensor Data for {device_id}")
@@ -249,29 +376,54 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
     
     async def _async_update_data(self, *, initial: bool = False) -> Dict[str, Any]:
         """Health Check und Fallback-Mechanismus (MQTT-Daten kommen Push-basiert)."""
+        try:
+            data = await self._async_check_mqtt(initial=initial)
+        except _MqttUnavailable:
+            if self._mqtt_sources:
+                self._log_mqtt_availability()
+                # Der Coordinator würde den bereits protokollierten Ausfall erneut melden.
+                self.last_update_success = False
+            raise
+        if self._mqtt_sources:
+            self._log_mqtt_availability()
+            if isinstance(self.last_exception, _MqttUnavailable):
+                self.last_update_success = True
+        return data
+
+    async def _async_check_mqtt(self, *, initial: bool) -> Dict[str, Any]:
         _LOGGER.debug("Führe Health Check durch")
 
+        if not initial and self._selected_source_ids().difference(self._mqtt_sources):
+            previous_topics = set(self._mqtt_topics)
+            try:
+                await self._setup_mqtt_topics()
+                new_topics = [topic for topic in self._mqtt_topics if topic not in previous_topics]
+                await self._subscribe_to_topics(new_topics)
+            except (MQTTConnectionError, MQTTSubscriptionError) as err:
+                raise UpdateFailed(str(err)) from err
         if not self._mqtt_topics:
+            return self._sensor_data.copy()
+        if initial:
+            try:
+                await self.mqtt_service.async_verify_subscriptions(self._mqtt_topics, require_all=False)
+            except (MQTTConnectionError, MQTTSubscriptionError) as err:
+                raise _MqttUnavailable(str(err)) from err
             return self._sensor_data.copy()
 
         if not self.mqtt_service.is_connected:
             _LOGGER.debug("MQTT-Verbindung nicht aktiv; starte Verbindung")
             connection_started = await self.mqtt_service.connect()
             if not connection_started:
-                _LOGGER.warning("MQTT-Verbindung nicht verfügbar")
-                raise UpdateFailed("MQTT nicht verbunden")
+                raise _MqttUnavailable("MQTT nicht verbunden")
 
         if not self.mqtt_service.is_connected:
-            if initial:
-                _LOGGER.debug(
-                    "MQTT-Verbindung wird hergestellt; warte auf Connect-Event"
-                )
-                return self._sensor_data.copy()
-            raise UpdateFailed("MQTT-Verbindung wird hergestellt")
+            raise _MqttUnavailable("MQTT-Verbindung wird hergestellt")
 
         if not self.mqtt_service.subscriptions_ready:
-            if not await self.mqtt_service.restore_subscriptions():
-                raise UpdateFailed("MQTT-Topics nicht abonniert")
+            if not await self.mqtt_service.restore_subscriptions() and not any(
+                self.mqtt_service.is_topic_active(topic) for topic in self._mqtt_topics
+            ):
+                raise _MqttUnavailable("MQTT-Topics nicht abonniert")
 
         return self._sensor_data.copy()
 
@@ -280,6 +432,9 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         if event.data.get("entry_id") != self.entry.entry_id:
             return
         try:
+            if self._shutdown_requested or not self.mqtt_service.is_connected:
+                return
+            self._log_mqtt_availability()
             self.async_set_updated_data(self._sensor_data)
         except Exception as e:
             _LOGGER.debug("Fehler beim Verarbeiten des MQTT-Connect-Events: %s", e)
@@ -288,10 +443,66 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         """Reagiere auf MQTT-Disconnect: UI-Update triggern (Entities können unavailable werden)."""
         if event.data.get("entry_id") != self.entry.entry_id:
             return
-        try:
-            self.async_set_update_error(UpdateFailed("MQTT nicht verbunden"))
-        except Exception as e:
-            _LOGGER.debug("Fehler beim Verarbeiten des MQTT-Disconnect-Events: %s", e)
+        if self._shutdown_requested:
+            return
+        self._log_broker_loss()
+        self.last_exception = _MqttUnavailable("MQTT nicht verbunden")
+        if self.last_update_success:
+            self.last_update_success = False
+            self.async_update_listeners()
+
+    def _log_broker_loss(self) -> None:
+        if not self._logged_outages.broker_unavailable:
+            _LOGGER.info("Die MQTT-Verbindung ist unterbrochen.")
+            self._logged_outages.broker_unavailable = True
+
+    def _log_mqtt_availability(self) -> None:
+        if not self.mqtt_service.is_connected:
+            self._log_broker_loss()
+            return
+        if self._logged_outages.broker_unavailable:
+            if not any(self.mqtt_service.is_topic_active(topic) for topic in self._mqtt_topics):
+                return
+            _LOGGER.info("Über MQTT können wieder Daten empfangen werden.")
+            self._logged_outages.broker_unavailable = False
+        for device_id in self._mqtt_sources:
+            self._log_source_availability(device_id)
+
+    def _log_source_availability(self, device_id: str) -> None:
+        source = self._mqtt_sources[device_id]
+        status = self.source_status(device_id, source.device_type)
+        if status in ("Offline", "Veraltet"):
+            if device_id in self._logged_outages.mqtt_sources:
+                return
+            self._logged_outages.mqtt_sources[device_id] = status
+            if status == "Offline":
+                _LOGGER.info("Für %s fehlt die Bestätigung des MQTT-Abonnements.", source.name)
+            else:
+                minutes = self.get_effective_stale_seconds(device_id, source.device_type) / 60
+                _LOGGER.info(
+                    "%s hat seit mindestens %g Minuten keine Messwerte gesendet.",
+                    source.name, minutes,
+                )
+        elif device_id in self._logged_outages.mqtt_sources:
+            if status is None and self._logged_outages.mqtt_sources[device_id] == "Veraltet":
+                return
+            del self._logged_outages.mqtt_sources[device_id]
+            _LOGGER.info("Die MQTT-Quelle %s ist wieder verfügbar.", source.name)
+
+    def source_status(self, device_id: str, device_type: str | None) -> str | None:
+        """Bewertet den Empfang für genau eine Messstelle oder einen Median."""
+        source = self._mqtt_sources.get(device_id)
+        if source is None or not self.mqtt_service.is_topic_active(source.topic):
+            return "Offline"
+        last_seen = self.get_device_last_seen(device_id)
+        limit = self.get_effective_stale_seconds(device_id, device_type)
+        now = time.monotonic()
+        if last_seen is not None:
+            return "Online" if now - last_seen <= limit else "Veraltet"
+        confirmed_at = self.mqtt_service.topic_confirmed_at(source.topic)
+        if confirmed_at is not None and now - confirmed_at >= limit:
+            return "Veraltet"
+        return None
 
     def get_device_last_seen(self, device_id: str) -> Optional[float]:
         """Gibt den Last-Seen Zeitstempel (monotonic seconds) für ein Gerät zurück."""
@@ -314,6 +525,114 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
             return self._per_type_stale[device_type.lower()]
         # Default
         return self._default_stale_seconds
+
+    def _selected_source_ids(self) -> set[str]:
+        """Gibt nur die aktuell gewählten MQTT-Quellen zurück."""
+        return set(self.selected_devices) | set(self.selected_median_entities)
+
+    @staticmethod
+    def _is_persistable_value(value: Any) -> bool:
+        """Prüft, ob ein MQTT-Wert verlustfrei als JSON abgelegt werden kann."""
+        if value is None or isinstance(value, (str, bool)):
+            return True
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        )
+
+    def _serialize_mqtt_state(self) -> dict[str, Any]:
+        """Bereitet die letzten echten MQTT-Werte für den HA-Store vor."""
+        self._mqtt_state_save_scheduled = False
+        self._mqtt_state_dirty = False
+        devices: dict[str, dict[str, Any]] = {}
+        for device_id in self._selected_source_ids():
+            data = self._sensor_data.get(device_id)
+            received_at = self._device_received_at.get(device_id)
+            if not data or received_at is None:
+                continue
+            serializable_data = {
+                field: value
+                for field, value in data.items()
+                if isinstance(field, str)
+                and self._is_persistable_value(value)
+            }
+            if serializable_data:
+                devices[device_id] = {
+                    "received_at": received_at,
+                    "data": serializable_data,
+                }
+        return {"devices": devices}
+
+    async def _async_save_mqtt_state(self) -> None:
+        """Schreibt einen offenen MQTT-Stand beim geordneten Abbau sofort."""
+        if not self._mqtt_state_dirty:
+            return
+        try:
+            await self._mqtt_state_store.async_save(self._serialize_mqtt_state())
+        except Exception:
+            self._mqtt_state_dirty = True
+            raise
+
+    async def async_forget_mqtt_state(self, device_id: str) -> None:
+        """Entfernt den gespeicherten Zustand einer abgewählten Messquelle."""
+        self._sensor_data.pop(device_id, None)
+        self._device_last_seen.pop(device_id, None)
+        self._device_received_at.pop(device_id, None)
+        self._mqtt_state_dirty = True
+        await self._async_save_mqtt_state()
+
+    async def _async_restore_mqtt_state(self) -> None:
+        """Stellt die letzten MQTT-Werte mit ihrem tatsächlichen Alter wieder her."""
+        try:
+            stored = await self._mqtt_state_store.async_load()
+        except Exception as err:
+            _LOGGER.warning("Der letzte MQTT-Stand konnte nicht gelesen werden: %s", err)
+            return
+        if not isinstance(stored, dict):
+            return
+        devices = stored.get("devices")
+        if not isinstance(devices, dict):
+            return
+
+        now_epoch = time.time()
+        now_monotonic = time.monotonic()
+        needs_prune = False
+        for device_id, saved in devices.items():
+            if (
+                not isinstance(device_id, str)
+                or device_id not in self._selected_source_ids()
+                or not isinstance(saved, dict)
+            ):
+                needs_prune = True
+                continue
+            if device_id in self._sensor_data:
+                continue
+            received_at = saved.get("received_at")
+            data = saved.get("data")
+            if (
+                not isinstance(received_at, (int, float))
+                or isinstance(received_at, bool)
+                or not 0 < received_at <= now_epoch
+                or not isinstance(data, dict)
+            ):
+                needs_prune = True
+                continue
+            restored_data = {
+                field: value
+                for field, value in data.items()
+                if isinstance(field, str)
+                and self._is_persistable_value(value)
+            }
+            if not restored_data:
+                needs_prune = True
+                continue
+            elapsed = now_epoch - received_at
+            self._sensor_data[device_id] = restored_data
+            self._device_received_at[device_id] = float(received_at)
+            self._device_last_seen[device_id] = now_monotonic - elapsed
+        if needs_prune:
+            await self._mqtt_state_store.async_save(self._serialize_mqtt_state())
 
     def _find_representative_entity_id(self, device_id: str) -> Optional[str]:
         """Findet eine beliebige Entity-ID, die zu einem Gerät gehört."""
@@ -341,69 +660,33 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
     
     async def _setup_mqtt_topics(self) -> None:
         """Richtet MQTT-Topics ein."""
-        try:
-            _LOGGER.debug("Richte MQTT-Topics ein")
-            topics: list[str] = []
+        sources = await _async_mqtt_sources(
+            self.config_service,
+            [device for device in self.selected_devices if device not in self._mqtt_sources],
+            [median for median in self.selected_median_entities if median not in self._mqtt_sources],
+            require_all=False,
+        )
+        self._mqtt_sources.update(sources)
 
-            # Topics für ausgewählte Geräte
-            for device_id in self.selected_devices:
-                device_info = await self.config_service.get_device_by_id(device_id)
-                if device_info:
-                    # Topic-Pattern aus der Geräte-Konfiguration verwenden
-                    topic_pattern = device_info.get("topic_pattern")
-                    if topic_pattern:
-                        # Topic-Pattern enthält bereits die Device-ID
-                        topic = topic_pattern
-                        topics.append(topic)
-                        _LOGGER.debug("Topic für %s: %s", device_id, topic)
-                    else:
-                        _LOGGER.warning("Kein topic_pattern für Gerät %s gefunden", device_id)
-            
-            # Topics für Median-Entities
-            for entity_id in self.selected_median_entities:
-                # Median-Entity Info laden (inkl. Fallback-Suchorte)
-                median_entities = await self.config_service.get_median_entities()
-                median_info = next(
-                    (entity for entity in median_entities if entity.get("id") == entity_id),
-                    None,
-                )
+        self._mqtt_topics = list(dict.fromkeys(source.topic for source in self._mqtt_sources.values()))
+        if not self._mqtt_topics and (self.selected_devices or self.selected_median_entities):
+            raise MQTTSubscriptionError("Für die ausgewählten Messquellen sind keine MQTT-Topics verfügbar")
 
-                if median_info:
-                    topic_pattern = median_info.get("topic_pattern")
-                    if topic_pattern:
-                        topic = topic_pattern
-                        topics.append(topic)
-                        _LOGGER.debug("Median Topic für %s: %s", entity_id, topic)
-                    else:
-                        _LOGGER.warning(
-                            "Kein topic_pattern für Median-Entity %s gefunden", entity_id
-                        )
-                else:
-                    _LOGGER.warning(
-                        "Median-Entity %s nicht in der Konfiguration gefunden", entity_id
-                    )
-            
-            self._mqtt_topics = list(dict.fromkeys(topics))
-            _LOGGER.debug("MQTT-Topics eingerichtet: %s", self._mqtt_topics)
-            
-        except Exception as e:
-            await self.error_handler.handle_error(e, "Setup MQTT Topics")
-            raise
-    
-    async def _subscribe_to_topics(self) -> None:
-        """Abonniert MQTT-Topics."""
-        try:
-            _LOGGER.debug("Abonniere MQTT-Topics")
-            
-            for topic in self._mqtt_topics:
-                _LOGGER.debug("Abonniere Topic: %s", topic)
+    async def _subscribe_to_topics(self, topics: list[str] | None = None) -> None:
+        """Merkt MQTT-Themen vor und abonniert sie bei bestehender Verbindung."""
+        first_error = None
+        for topic in self._mqtt_topics if topics is None else topics:
+            try:
                 await self.mqtt_service.subscribe(topic, self._mqtt_message_wrapper)
-            
-            _LOGGER.info("MQTT-Topics abonniert: %d Topics", len(self._mqtt_topics))
-            
-        except Exception as e:
-            await self.error_handler.handle_error(e, "Subscribe to Topics")
-            raise
+            except (MQTTConnectionError, MQTTSubscriptionError) as err:
+                first_error = first_error or err
+            except Exception as err:
+                await self.error_handler.handle_error(err, "Subscribe to Topics")
+                raise
+        if first_error is not None and not any(
+            self.mqtt_service.is_topic_active(topic) for topic in self._mqtt_topics
+        ):
+            raise first_error
     
     async def _mqtt_message_wrapper(self, topic: str, payload: Any) -> None:
         """Verarbeitet eine vom MQTT-Worker zugelassene Nachricht."""
@@ -468,3 +751,185 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                 device_entities.append(entity_data)
         
         return device_entities 
+
+
+class _SupplementalSourceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Protokolliert die Erreichbarkeit einer Zusatzquelle einmal je Übergang."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        logger: logging.Logger,
+        name: str,
+        update_interval: timedelta,
+        source_key: str,
+    ) -> None:
+        super().__init__(
+            hass,
+            logger,
+            name=name,
+            update_interval=update_interval,
+            config_entry=entry,
+            always_update=False,
+        )
+        self._unavailable_services = availability_log_state(
+            hass, entry.entry_id
+        ).unavailable_services
+        self._source_key = source_key
+        if source_key in self._unavailable_services:
+            self.last_update_success = False
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        try:
+            data = await self._async_fetch_source()
+        except (ClientError, TimeoutError) as err:
+            if self._source_key not in self._unavailable_services:
+                self.logger.info("%s ist nicht erreichbar: %s", self.name, err)
+                self._unavailable_services.add(self._source_key)
+            # Der HA-Koordinator meldet den Übergang sonst zusätzlich als Fehler.
+            self.last_update_success = False
+            raise UpdateFailed(str(err)) from err
+        if self._source_key in self._unavailable_services:
+            self.logger.info("%s ist wieder erreichbar", self.name)
+            self._unavailable_services.remove(self._source_key)
+            self.last_update_success = True
+        return data
+
+    async def _async_fetch_source(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class DwdPollenCoordinator(_SupplementalSourceCoordinator):
+    """Lädt die DWD-Pollenflugvorhersage unabhängig von MQTT."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            entry,
+            logging.getLogger(f"{__package__}.pollen"),
+            "DWD Pollenflug Tiefland Sachsen",
+            timedelta(hours=1),
+            DWD_POLLEN_SOURCE,
+        )
+
+    async def _async_fetch_source(self) -> dict[str, Any]:
+        try:
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                DWD_POLLEN_URL,
+                timeout=ClientTimeout(total=10),
+            ) as response:
+                response.raise_for_status()
+                payload = await response.json(content_type=None)
+            return parse_dwd_pollen(payload)
+        except (PollenDataError, ValueError) as err:
+            raise UpdateFailed(
+                f"DWD-Pollenflug enthält ungültige Daten: {err}"
+            ) from err
+
+
+class DwdPrecipitationCoordinator(_SupplementalSourceCoordinator):
+    """Lädt eine feste DWD-Niederschlagsstation unabhängig von MQTT."""
+
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, station_id: str
+    ) -> None:
+        station = DWD_PRECIPITATION_STATIONS[station_id]
+        super().__init__(
+            hass,
+            entry,
+            logging.getLogger(f"{__package__}.precipitation"),
+            f"DWD Niederschlag {station['name']}",
+            timedelta(minutes=15),
+            station["source"],
+        )
+        self.station_id = station_id
+        self._url = station["url"]
+        self._etag: str | None = None
+        self._last_modified: str | None = None
+        self._archive: bytes | None = None
+
+    async def _async_fetch_source(self) -> dict[str, Any]:
+        headers = {}
+        if self._etag:
+            headers["If-None-Match"] = self._etag
+        if self._last_modified:
+            headers["If-Modified-Since"] = self._last_modified
+        try:
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                self._url,
+                headers=headers,
+                timeout=ClientTimeout(total=15),
+            ) as response:
+                if response.status == 304 and self._archive is not None:
+                    return await self.hass.async_add_executor_job(
+                        parse_dwd_precipitation,
+                        self._archive,
+                        self.station_id,
+                    )
+                response.raise_for_status()
+                archive = await async_read_precipitation_archive(response)
+                etag = response.headers.get("ETag")
+                last_modified = response.headers.get("Last-Modified")
+            parsed = await self.hass.async_add_executor_job(
+                parse_dwd_precipitation, archive, self.station_id
+            )
+            self._archive = archive
+            self._etag = etag
+            self._last_modified = last_modified
+            return parsed
+        except (PrecipitationDataError, ValueError) as err:
+            raise UpdateFailed(
+                f"DWD-Niederschlag {self.station_id} enthält ungültige Daten: {err}"
+            ) from err
+
+
+class GeoBoxBrandisCoordinator(_SupplementalSourceCoordinator):
+    """Lädt die öffentliche GeoBox-Station Brandis unabhängig von MQTT."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            entry,
+            logging.getLogger(f"{__package__}.geobox"),
+            "GeoBox Agrarwetter Brandis",
+            timedelta(minutes=15),
+            GEOBOX_BRANDIS_SOURCE,
+        )
+        self._etag: str | None = None
+        self._payload: Any = None
+
+    async def _async_fetch_source(self) -> dict[str, Any]:
+        headers = {"If-None-Match": self._etag} if self._etag else {}
+        try:
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                GEOBOX_BRANDIS_URL,
+                headers=headers,
+                params={
+                    "where": f"de_id='{GEOBOX_BRANDIS_STATION_ID}'",
+                    "outFields": _GEOBOX_OUT_FIELDS,
+                    "returnGeometry": "false",
+                    "f": "json",
+                },
+                timeout=ClientTimeout(total=15),
+            ) as response:
+                if response.status == 304:
+                    if self._payload is None:
+                        raise GeoBoxDataError(
+                            "GeoBox-Antwort 304 ohne Cache"
+                        )
+                    return parse_geobox_brandis(self._payload)
+                response.raise_for_status()
+                payload = await response.json(content_type=None)
+                etag = response.headers.get("ETag")
+            parsed = parse_geobox_brandis(payload)
+            self._payload = payload
+            self._etag = etag
+            return parsed
+        except (GeoBoxDataError, ValueError) as err:
+            raise UpdateFailed(
+                f"GeoBox-Station Brandis enthält ungültige Daten: {err}"
+            ) from err

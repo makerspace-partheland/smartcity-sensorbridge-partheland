@@ -4,12 +4,41 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
 
-from .config_service import ConfigService
-from .coordinator import SensorBridgeCoordinator
+from .const import DOMAIN
+
+if TYPE_CHECKING:
+    from .config_service import ConfigService
+    from .coordinator import SensorBridgeCoordinator
+
+
+def entry_settings(entry: ConfigEntry) -> dict[str, Any]:
+    """Liest die Auswahl aus den Optionen oder aus einem älteren Eintrag."""
+    return {**entry.data, **entry.options}
+
+
+@dataclass(slots=True)
+class AvailabilityLogState:
+    """Merkt sich gemeldete Ausfälle auch bei einem erneuten Einrichtungsversuch."""
+
+    broker_unavailable: bool = False
+    mqtt_sources: dict[str, str] = field(default_factory=dict)
+    unavailable_services: set[str] = field(default_factory=set)
+
+
+def availability_log_state(hass: HomeAssistant, entry_id: str) -> AvailabilityLogState:
+    entries: dict[str, AvailabilityLogState] = hass.data.setdefault(DOMAIN, {}).setdefault(
+        "availability_logs", {}
+    )
+    return entries.setdefault(entry_id, AvailabilityLogState())
+
+
+def clear_availability_log_state(hass: HomeAssistant, entry_id: str) -> None:
+    hass.data.get(DOMAIN, {}).get("availability_logs", {}).pop(entry_id, None)
 
 
 @dataclass(slots=True)
@@ -35,4 +64,4 @@ class SensorBridgeRuntimeData:
     )
 
 
-SensorBridgeConfigEntry = ConfigEntry[SensorBridgeRuntimeData]
+SensorBridgeConfigEntry = ConfigEntry[SensorBridgeRuntimeData | None]
