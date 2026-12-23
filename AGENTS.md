@@ -5,3 +5,5 @@ Vor jedem Commit müssen alle anwendbaren Regeln der [Home Assistant Integration
 Für Paho gilt die von den unterstützten Home-Assistant-Versionen verwendete Version. Nutzer wählen Messstellen selbst aus. Neue Sensoren einer ausgewählten Messstelle werden automatisch ergänzt.
 
 Vor der Veröffentlichung müssen die eigenen Tests einschließlich Neuinstallation, Update und visueller Abnahme erfolgreich sein. Ein Releaseauftrag endet mit der Veröffentlichung des geprüften Releases.
+
+Für ein Marketplace-Release im [Freigabeworkflow](.github/workflows/ci.yml) prüfen, dass der zu veröffentlichende Commit den Home-Assistant-Test mit der in `hacs.json` festgelegten Mindestversion und die Marketplace-Validierung bestanden hat.
