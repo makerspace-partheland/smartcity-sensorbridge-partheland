@@ -34,6 +34,7 @@ from .const import (
     EVENT_SENSOR_DATA_RECEIVED,
 )
 from .geobox import GEOBOX_BRANDIS_STATION_ID, GeoBoxDataError, parse_geobox_brandis
+from .http_response import async_read_json
 from .pollen import PollenDataError, parse_dwd_pollen
 from .precipitation import (
     PrecipitationDataError,
@@ -56,6 +57,7 @@ _GEOBOX_OUT_FIELDS = (
 )
 _MQTT_STATE_STORE_VERSION = 1
 _MQTT_STATE_SAVE_DELAY = 30
+_MAX_SUPPLEMENTAL_JSON_BYTES = 1024 * 1024
 
 
 class _MqttUnavailable(UpdateFailed):
@@ -818,10 +820,14 @@ class DwdPollenCoordinator(_SupplementalSourceCoordinator):
             session = async_get_clientsession(self.hass)
             async with session.get(
                 DWD_POLLEN_URL,
+                headers={"Accept-Encoding": "identity"},
+                auto_decompress=False,
                 timeout=ClientTimeout(total=10),
             ) as response:
                 response.raise_for_status()
-                payload = await response.json(content_type=None)
+                payload = await async_read_json(
+                    response, max_bytes=_MAX_SUPPLEMENTAL_JSON_BYTES
+                )
             return parse_dwd_pollen(payload)
         except (PollenDataError, ValueError) as err:
             raise UpdateFailed(
@@ -902,12 +908,15 @@ class GeoBoxBrandisCoordinator(_SupplementalSourceCoordinator):
         self._payload: Any = None
 
     async def _async_fetch_source(self) -> dict[str, Any]:
-        headers = {"If-None-Match": self._etag} if self._etag else {}
+        headers = {"Accept-Encoding": "identity"}
+        if self._etag:
+            headers["If-None-Match"] = self._etag
         try:
             session = async_get_clientsession(self.hass)
             async with session.get(
                 GEOBOX_BRANDIS_URL,
                 headers=headers,
+                auto_decompress=False,
                 params={
                     "where": f"de_id='{GEOBOX_BRANDIS_STATION_ID}'",
                     "outFields": _GEOBOX_OUT_FIELDS,
@@ -923,7 +932,9 @@ class GeoBoxBrandisCoordinator(_SupplementalSourceCoordinator):
                         )
                     return parse_geobox_brandis(self._payload)
                 response.raise_for_status()
-                payload = await response.json(content_type=None)
+                payload = await async_read_json(
+                    response, max_bytes=_MAX_SUPPLEMENTAL_JSON_BYTES
+                )
                 etag = response.headers.get("ETag")
             parsed = parse_geobox_brandis(payload)
             self._payload = payload

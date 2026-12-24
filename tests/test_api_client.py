@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from json import JSONDecodeError
+from json import JSONDecodeError, dumps
 
 import pytest
 from aiohttp import ClientConnectionError
@@ -16,7 +16,10 @@ from custom_components.sensorbridge_partheland.const import DEVICE_API_URL
 
 class FakeResponse:
     def __init__(self, payload, status=200):
-        self.payload = payload
+        self.chunks = [dumps(payload).encode()]
+        self.headers = {}
+        self.content_length = None
+        self.content = self
         self.status = status
 
     async def __aenter__(self):
@@ -25,8 +28,9 @@ class FakeResponse:
     async def __aexit__(self, exc_type, exc, traceback):
         return False
 
-    async def json(self, content_type=None):
-        return self.payload
+    async def iter_chunked(self, size):
+        for chunk in self.chunks:
+            yield chunk
 
 
 class FakeSession:
@@ -80,6 +84,8 @@ async def test_catalog_normalizes_device_and_sensor_metadata():
     devices = await DeviceCatalogClient(session).async_get_devices()
 
     assert session.calls[0][0] == DEVICE_API_URL
+    assert session.calls[0][1]["headers"] == {"Accept-Encoding": "identity"}
+    assert session.calls[0][1]["auto_decompress"] is False
     assert devices == [
         {
             "id": "Naunhof_Nr1",
@@ -142,20 +148,53 @@ async def test_catalog_rejects_http_errors():
 
 @pytest.mark.parametrize(
     "error",
-    [ClientConnectionError("Verbindung unterbrochen"), TimeoutError(), JSONDecodeError("JSON", "{", 1)],
-    ids=["connection", "timeout", "invalid-json"],
+    [ClientConnectionError("Verbindung unterbrochen"), TimeoutError()],
+    ids=["connection", "timeout"],
 )
-async def test_catalog_preserves_cause_of_request_and_decoding_errors(mocker, error):
-    response = FakeResponse({})
-    session = FakeSession(response)
-    if isinstance(error, JSONDecodeError):
-        mocker.patch.object(response, "json", side_effect=error)
-    else:
-        mocker.patch.object(session, "get", side_effect=error)
+async def test_catalog_preserves_cause_of_request_errors(mocker, error):
+    session = FakeSession(FakeResponse({}))
+    mocker.patch.object(session, "get", side_effect=error)
 
     with pytest.raises(DeviceCatalogError, match="konnte nicht geladen werden") as caught:
         await DeviceCatalogClient(session).async_get_devices()
     assert caught.value.__cause__ is error
+
+
+async def test_catalog_preserves_json_decoding_error():
+    response = FakeResponse({})
+    response.chunks = [b"{"]
+    with pytest.raises(DeviceCatalogError, match="konnte nicht geladen werden") as caught:
+        await DeviceCatalogClient(FakeSession(response)).async_get_devices()
+    assert isinstance(caught.value.__cause__, JSONDecodeError)
+
+
+@pytest.mark.parametrize(
+    ("declared_length", "chunks"),
+    [(None, [b'{"x":', b'123}']), (9, [b"{}"])],
+    ids=["stream", "header"],
+)
+async def test_catalog_rejects_responses_over_the_size_limit(
+    monkeypatch, declared_length, chunks
+):
+    monkeypatch.setattr(
+        "custom_components.sensorbridge_partheland.api_client._MAX_CATALOG_BYTES", 8
+    )
+    response = FakeResponse({})
+    response.content_length = declared_length
+    response.chunks = chunks
+
+    with pytest.raises(DeviceCatalogError) as caught:
+        await DeviceCatalogClient(FakeSession(response)).async_get_devices()
+    assert str(caught.value.__cause__) == "JSON-Antwort ist zu groß"
+
+
+async def test_catalog_rejects_a_compressed_response():
+    response = FakeResponse({})
+    response.headers["Content-Encoding"] = "gzip"
+
+    with pytest.raises(DeviceCatalogError) as caught:
+        await DeviceCatalogClient(FakeSession(response)).async_get_devices()
+    assert str(caught.value.__cause__) == "Komprimierte JSON-Antwort wird nicht unterstützt"
 
 
 @pytest.mark.parametrize(
