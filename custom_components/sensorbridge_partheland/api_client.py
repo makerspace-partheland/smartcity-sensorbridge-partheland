@@ -8,6 +8,9 @@ from typing import Any, Iterable
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from .const import DEFAULT_TIMEOUT, DEVICE_API_URL
+from .http_response import async_read_json
+
+_MAX_CATALOG_BYTES = 5 * 1024 * 1024
 
 DEVICE_TYPE_MAP = {
     "SenseBoxDevice": "senseBox",
@@ -31,13 +34,15 @@ class DeviceCatalogClient:
         try:
             async with self._session.get(
                 DEVICE_API_URL,
+                headers={"Accept-Encoding": "identity"},
+                auto_decompress=False,
                 timeout=ClientTimeout(total=DEFAULT_TIMEOUT),
             ) as response:
                 if response.status != HTTPStatus.OK:
                     raise DeviceCatalogError(
                         f"Gerätekatalog antwortet mit HTTP {response.status}"
                     )
-                payload = await response.json(content_type=None)
+                payload = await async_read_json(response, max_bytes=_MAX_CATALOG_BYTES)
         except DeviceCatalogError:
             raise
         except (ClientError, asyncio.TimeoutError, ValueError, TypeError) as error:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from json import dumps
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -249,6 +250,8 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
         def __init__(self, status):
             self.status = status
             self.headers = {"ETag": '"brandis-test"'}
+            self.content_length = None
+            self.content = self
 
         async def __aenter__(self):
             return self
@@ -259,8 +262,9 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
         def raise_for_status(self):
             return None
 
-        async def json(self, content_type=None):
-            return _payload()
+        async def iter_chunked(self, size):
+            assert self.status == 200
+            yield dumps(_payload()).encode()
 
     class _Session:
         def __init__(self):
@@ -268,6 +272,7 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
             self.headers = []
 
         def get(self, *args, **kwargs):
+            assert kwargs["auto_decompress"] is False
             self.headers.append(kwargs["headers"])
             return next(self.responses)
 
@@ -292,9 +297,9 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
             await coordinator._async_update_data()
 
     assert session.headers == [
-        {},
-        {"If-None-Match": '"brandis-test"'},
-        {"If-None-Match": '"brandis-test"'},
+        {"Accept-Encoding": "identity"},
+        {"Accept-Encoding": "identity", "If-None-Match": '"brandis-test"'},
+        {"Accept-Encoding": "identity", "If-None-Match": '"brandis-test"'},
     ]
 
 
@@ -335,7 +340,10 @@ async def test_geobox_logs_one_unreachable_transition_and_recovery(
     response.__aenter__.return_value = response
     response.status = 200
     response.headers = {"ETag": '"brandis-test"'}
-    response.json = AsyncMock(return_value=_payload())
+    response.content_length = None
+    response.content.iter_chunked.return_value.__aiter__.return_value = [
+        dumps(_payload()).encode()
+    ]
     session = Mock()
     session.get.side_effect = [
         response,

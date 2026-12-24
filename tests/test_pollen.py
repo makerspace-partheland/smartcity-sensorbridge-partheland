@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from json import dumps
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -28,6 +29,17 @@ from custom_components.sensorbridge_partheland.pollen import (
     create_pollen_entities,
     parse_dwd_pollen,
 )
+
+
+def _json_response(payload):
+    response = MagicMock()
+    response.__aenter__.return_value = response
+    response.headers = {}
+    response.content_length = None
+    response.content.iter_chunked.return_value.__aiter__.return_value = [
+        dumps(payload).encode()
+    ]
+    return response
 
 
 def _payload() -> dict:
@@ -161,11 +173,9 @@ async def test_pollen_sensor_clears_previous_value_and_attributes_for_invalid_fo
 
 
 async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass, mocker):
-    response = MagicMock()
-    response.__aenter__.return_value = response
-    response.json = AsyncMock(side_effect=[_payload(), {"content": None}, _payload()])
+    response = _json_response(_payload())
     session = Mock()
-    session.get.return_value = response
+    session.get.side_effect = [response, _json_response({"content": None}), response]
     mocker.patch(
         "custom_components.sensorbridge_partheland.coordinator.async_get_clientsession",
         return_value=session,
@@ -191,6 +201,8 @@ async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass
         assert hazel.available is True
 
     assert session.get.call_args.args == (DWD_POLLEN_URL,)
+    assert session.get.call_args.kwargs["headers"] == {"Accept-Encoding": "identity"}
+    assert session.get.call_args.kwargs["auto_decompress"] is False
 
     assert [entity.unique_id for entity in entities] == [
         "dwd_pollen:81:hazel",
@@ -215,9 +227,7 @@ async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass
 
 
 async def test_pollen_logs_one_unreachable_transition_and_recovery(hass, mocker, caplog):
-    response = MagicMock()
-    response.__aenter__.return_value = response
-    response.json = AsyncMock(return_value=_payload())
+    response = _json_response(_payload())
     session = Mock()
     session.get.side_effect = [
         response,
@@ -265,9 +275,7 @@ async def test_pollen_logs_one_unreachable_transition_and_recovery(hass, mocker,
 
 
 async def test_pollen_data_error_is_not_logged_as_unreachable(hass, mocker, caplog):
-    response = MagicMock()
-    response.__aenter__.return_value = response
-    response.json = AsyncMock(return_value={"content": None})
+    response = _json_response({"content": None})
 
     mocker.patch(
         "custom_components.sensorbridge_partheland.coordinator."
