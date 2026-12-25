@@ -821,6 +821,7 @@ class DwdPollenCoordinator(_SupplementalSourceCoordinator):
             async with session.get(
                 DWD_POLLEN_URL,
                 headers={"Accept-Encoding": "identity"},
+                allow_redirects=False,
                 auto_decompress=False,
                 timeout=ClientTimeout(total=10),
             ) as response:
@@ -857,7 +858,7 @@ class DwdPrecipitationCoordinator(_SupplementalSourceCoordinator):
         self._archive: bytes | None = None
 
     async def _async_fetch_source(self) -> dict[str, Any]:
-        headers = {}
+        headers = {"Accept-Encoding": "identity"}
         if self._etag:
             headers["If-None-Match"] = self._etag
         if self._last_modified:
@@ -867,6 +868,8 @@ class DwdPrecipitationCoordinator(_SupplementalSourceCoordinator):
             async with session.get(
                 self._url,
                 headers=headers,
+                allow_redirects=False,
+                auto_decompress=False,
                 timeout=ClientTimeout(total=15),
             ) as response:
                 if response.status == 304 and self._archive is not None:
@@ -916,6 +919,7 @@ class GeoBoxBrandisCoordinator(_SupplementalSourceCoordinator):
             async with session.get(
                 GEOBOX_BRANDIS_URL,
                 headers=headers,
+                allow_redirects=False,
                 auto_decompress=False,
                 params={
                     "where": f"de_id='{GEOBOX_BRANDIS_STATION_ID}'",

@@ -35,6 +35,7 @@ def _json_response(payload):
     response = MagicMock()
     response.__aenter__.return_value = response
     response.headers = {}
+    response.status = 200
     response.content_length = None
     response.content.iter_chunked.return_value.__aiter__.return_value = [
         dumps(payload).encode()
@@ -88,6 +89,7 @@ def test_parse_dwd_pollen_maps_all_levels_and_forecast_periods():
     assert parsed["species"]["alder"]["dayafter_to"] == "medium_to_high"
     assert parsed["species"]["ash"]["today"] == "high"
     assert parsed["species"]["ash"]["tomorrow"] is None
+    assert parsed["species"]["ash"]["tomorrow_raw"] == "-1"
     assert parsed["species"]["ragweed"]["today"] is None
     assert len(parsed["species"]) == 8
 
@@ -103,6 +105,7 @@ def test_parse_dwd_pollen_rejects_missing_region_and_stale_data():
 
     unknown = _payload()
     unknown["content"][0]["Pollen"]["Birke"]["today"] = []
+    unknown["content"][0]["Pollen"]["Birke"]["dayafter_to"] = "unbekannter Wert " * 20
     unknown["content"][0]["Pollen"].pop("Ambrosia")
     parsed = parse_dwd_pollen(
         unknown,
@@ -110,6 +113,7 @@ def test_parse_dwd_pollen_rejects_missing_region_and_stale_data():
     )
     assert parsed["species"]["birch"]["today"] is None
     assert parsed["species"]["birch"]["tomorrow"] == "low"
+    assert parsed["species"]["birch"]["dayafter_to_raw"] is None
     assert parsed["species"]["ragweed"] == {
         "today": None,
         "today_raw": None,
@@ -202,6 +206,7 @@ async def test_pollen_entities_have_stable_identity_and_forecast_attributes(hass
 
     assert session.get.call_args.args == (DWD_POLLEN_URL,)
     assert session.get.call_args.kwargs["headers"] == {"Accept-Encoding": "identity"}
+    assert session.get.call_args.kwargs["allow_redirects"] is False
     assert session.get.call_args.kwargs["auto_decompress"] is False
 
     assert [entity.unique_id for entity in entities] == [

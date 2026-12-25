@@ -116,11 +116,22 @@ async def test_download_rejects_oversized_archive(monkeypatch, declared_length):
 
     content = Mock()
     content.iter_chunked.return_value = chunks()
-    response = SimpleNamespace(content_length=declared_length, content=content)
+    response = SimpleNamespace(
+        status=200, headers={}, content_length=declared_length, content=content
+    )
     with pytest.raises(PrecipitationDataError, match="zu groß"):
         await async_read_precipitation_archive(response)
     if declared_length is not None:
         content.iter_chunked.assert_not_called()
+
+
+async def test_download_rejects_transport_compression_before_reading():
+    response = SimpleNamespace(
+        status=200, headers={"Content-Encoding": "gzip"}, content=Mock()
+    )
+    with pytest.raises(PrecipitationDataError, match="Komprimierte HTTP-Antwort"):
+        await async_read_precipitation_archive(response)
+    response.content.iter_chunked.assert_not_called()
 
 
 def test_csv_ignores_foreign_station_and_invalid_timestamp():
@@ -350,6 +361,8 @@ async def test_coordinator_reparses_cached_archive_after_not_modified(
             self.headers = []
 
         def get(self, *args, **kwargs):
+            assert kwargs["allow_redirects"] is False
+            assert kwargs["auto_decompress"] is False
             self.headers.append(kwargs["headers"])
             return next(self.responses)
 
@@ -377,8 +390,9 @@ async def test_coordinator_reparses_cached_archive_after_not_modified(
     assert second["today"] is None
     assert first["last_hour"] == second["last_hour"] == 1.2
     assert first["last_measurement"] == second["last_measurement"]
-    validators = {"If-None-Match": '"test"', "If-Modified-Since": last_modified}
-    assert session.headers == [{}, validators, validators]
+    identity = {"Accept-Encoding": "identity"}
+    validators = {**identity, "If-None-Match": '"test"', "If-Modified-Since": last_modified}
+    assert session.headers == [identity, validators, validators]
 
 
 async def test_precipitation_logs_one_unreachable_transition_and_recovery(

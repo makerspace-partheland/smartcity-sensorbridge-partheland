@@ -19,7 +19,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
@@ -35,6 +35,7 @@ from .const import (
     DWD_PRECIPITATION_STATIONS,
     GEOBOX_BRANDIS_SOURCE,
     MANUFACTURER,
+    MAX_CATALOG_SENSORS_PER_DEVICE,
 )
 from .coordinator import SensorBridgeCoordinator
 from .interfaces import ConfigServiceProtocol
@@ -324,10 +325,31 @@ async def create_device_entities(
             priority = ["LuftTemp", "TempC1", "TempC2", "WasserTemp", "WasserTemp_1", "WasserTemp_2"]
             sensors = sorted(sensors, key=lambda s: (s not in priority, priority.index(s) if s in priority else 999))
 
+        hass = coordinator.hass
+        registry = er.async_get(hass)
+        registered_device = dr.async_get(hass).async_get_device(
+            identifiers={(DOMAIN, device_id)}
+        )
+        registered_ids = set()
+        if registered_device:
+            registered_ids = {
+                row.unique_id
+                for row in er.async_entries_for_device(
+                    registry, registered_device.id, include_disabled_entities=True
+                )
+                if row.domain == "sensor"
+                and row.platform == DOMAIN
+                and row.unique_id != meta_entity.unique_id
+            }
+        remaining = max(0, MAX_CATALOG_SENSORS_PER_DEVICE - len(registered_ids))
         for sensor_name in sensors:
             unique_id = await _resolve_sensor_unique_id(
-                coordinator.hass, device_id, sensor_name, config_service
+                hass, device_id, sensor_name, config_service
             )
+            if unique_id not in registered_ids:
+                if remaining == 0:
+                    continue
+                remaining -= 1
             entity_data = {
                 "device_id": device_id,
                 "sensor_type": sensor_name,

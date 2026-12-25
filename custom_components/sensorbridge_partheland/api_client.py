@@ -35,6 +35,7 @@ class DeviceCatalogClient:
             async with self._session.get(
                 DEVICE_API_URL,
                 headers={"Accept-Encoding": "identity"},
+                allow_redirects=False,
                 auto_decompress=False,
                 timeout=ClientTimeout(total=DEFAULT_TIMEOUT),
             ) as response:
