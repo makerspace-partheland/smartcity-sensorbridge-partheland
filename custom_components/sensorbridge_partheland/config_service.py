@@ -16,7 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api_client import DeviceCatalogClient, DeviceCatalogError, filter_selection_candidates
-from .const import CONFIG_FILE
+from .const import CONFIG_FILE, MAX_CATALOG_SENSORS_PER_DEVICE
 from .interfaces import ConfigServiceProtocol
 
 _LOGGER = logging.getLogger(__name__)
@@ -415,29 +415,27 @@ class ConfigService(ConfigServiceProtocol):
             if isinstance(device_id, str)
             else {}
         )
-        stored_sensors = stored.get("sensors", [])
-        if isinstance(stored_sensors, list) and stored_sensors:
+        stored_data = {}
+        if stored:
             stored_data = await self._filter_catalog_sensor_data(
                 {**stored, "type": merged.get("type") or stored.get("type")}
             )
-            merged["sensors"] = list(
-                dict.fromkeys(
-                    [
-                        *(merged.get("sensors") or []),
-                        *stored_data.get("sensors", []),
-                    ]
-                )
-            )
-            stored_metadata = stored.get("sensor_metadata")
-            live_metadata = merged.get("sensor_metadata")
-            merged["sensor_metadata"] = {
-                **(
-                    stored_data.get("sensor_metadata", {})
-                    if isinstance(stored_metadata, dict)
-                    else {}
-                ),
-                **(live_metadata if isinstance(live_metadata, dict) else {}),
-            }
+        previous = stored_data.get("sensors", [])
+        known = set(previous)
+        remaining = max(0, MAX_CATALOG_SENSORS_PER_DEVICE - len(known))
+        live = merged["sensors"]
+        added = [name for name in live if name not in known][:remaining]
+        admitted = known.union(added)
+        merged["sensors"] = list(
+            dict.fromkeys([*(name for name in live if name in admitted), *previous])
+        )
+        merged["sensor_metadata"] = {
+            **stored_data.get("sensor_metadata", {}),
+            **{
+                name: metadata for name, metadata in merged["sensor_metadata"].items()
+                if name in admitted
+            },
+        }
         return merged
 
     async def _filter_catalog_sensor_data(
@@ -451,7 +449,8 @@ class ConfigService(ConfigServiceProtocol):
         sensor_metadata = device.get("sensor_metadata", {})
         filtered_metadata: Dict[str, Any] = {}
         sensors: list[str] = []
-        for field in device.get("sensors", []):
+        fields = device.get("sensors")
+        for field in fields if isinstance(fields, list) else []:
             if not isinstance(field, str) or not field:
                 continue
             canonical = (

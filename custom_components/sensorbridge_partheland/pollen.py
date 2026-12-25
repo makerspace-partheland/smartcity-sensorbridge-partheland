@@ -86,7 +86,8 @@ def parse_dwd_pollen(
         values: dict[str, str | None] = {}
         for period in ("today", "tomorrow", "dayafter_to"):
             raw = forecast.get(period) if isinstance(forecast, dict) else None
-            raw = raw if isinstance(raw, str) else None
+            if not isinstance(raw, str) or (raw != "-1" and raw not in _POLLEN_LEVELS):
+                raw = None
             values[period] = _POLLEN_LEVELS.get(raw) if raw is not None else None
             values[f"{period}_raw"] = raw
         species[species_key] = values

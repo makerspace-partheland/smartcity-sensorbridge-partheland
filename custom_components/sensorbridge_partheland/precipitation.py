@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
+from aiohttp import ClientResponse
+
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -20,6 +22,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, DWD_PRECIPITATION_STATIONS
+from .http_response import async_read_body
 
 if TYPE_CHECKING:
     from .coordinator import DwdPrecipitationCoordinator
@@ -193,16 +196,11 @@ def _is_contiguous(rows: list[tuple[datetime, float]]) -> bool:
     )
 
 
-async def async_read_precipitation_archive(response: Any) -> bytes:
-    content_length = response.content_length
-    if content_length is not None and content_length > _MAX_DOWNLOAD_BYTES:
-        raise PrecipitationDataError("DWD-Niederschlagsdatei ist zu groß")
-    chunks = bytearray()
-    async for chunk in response.content.iter_chunked(64 * 1024):
-        chunks.extend(chunk)
-        if len(chunks) > _MAX_DOWNLOAD_BYTES:
-            raise PrecipitationDataError("DWD-Niederschlagsdatei ist zu groß")
-    return bytes(chunks)
+async def async_read_precipitation_archive(response: ClientResponse) -> bytes:
+    try:
+        return bytes(await async_read_body(response, max_bytes=_MAX_DOWNLOAD_BYTES))
+    except ValueError as err:
+        raise PrecipitationDataError(str(err)) from err
 
 
 def create_precipitation_entities(

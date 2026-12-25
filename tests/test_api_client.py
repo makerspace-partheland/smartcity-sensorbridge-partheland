@@ -85,6 +85,7 @@ async def test_catalog_normalizes_device_and_sensor_metadata():
 
     assert session.calls[0][0] == DEVICE_API_URL
     assert session.calls[0][1]["headers"] == {"Accept-Encoding": "identity"}
+    assert session.calls[0][1]["allow_redirects"] is False
     assert session.calls[0][1]["auto_decompress"] is False
     assert devices == [
         {
@@ -139,10 +140,11 @@ async def test_catalog_rejects_duplicate_measurement_ids():
 
 
 @pytest.mark.asyncio
-async def test_catalog_rejects_http_errors():
-    session = FakeSession(FakeResponse({}, status=503))
+@pytest.mark.parametrize("status", [302, 503])
+async def test_catalog_rejects_non_ok_responses(status):
+    session = FakeSession(FakeResponse({}, status=status))
 
-    with pytest.raises(DeviceCatalogError, match="HTTP 503"):
+    with pytest.raises(DeviceCatalogError, match=f"HTTP {status}"):
         await DeviceCatalogClient(session).async_get_devices()
 
 
@@ -185,7 +187,7 @@ async def test_catalog_rejects_responses_over_the_size_limit(
 
     with pytest.raises(DeviceCatalogError) as caught:
         await DeviceCatalogClient(FakeSession(response)).async_get_devices()
-    assert str(caught.value.__cause__) == "JSON-Antwort ist zu groß"
+    assert str(caught.value.__cause__) == "HTTP-Antwort ist zu groß"
 
 
 async def test_catalog_rejects_a_compressed_response():
@@ -194,7 +196,7 @@ async def test_catalog_rejects_a_compressed_response():
 
     with pytest.raises(DeviceCatalogError) as caught:
         await DeviceCatalogClient(FakeSession(response)).async_get_devices()
-    assert str(caught.value.__cause__) == "Komprimierte JSON-Antwort wird nicht unterstützt"
+    assert str(caught.value.__cause__) == "Komprimierte HTTP-Antwort wird nicht unterstützt"
 
 
 @pytest.mark.parametrize(

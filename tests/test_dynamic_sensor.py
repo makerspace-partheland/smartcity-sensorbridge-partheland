@@ -275,6 +275,43 @@ async def test_catalog_adds_new_fields_and_keeps_recent_fields_after_an_outage(
     assert registry.async_get_entity_id("sensor", DOMAIN, "station_humidity") == humidity_id
 
 
+async def test_catalog_sensor_budget_survives_refresh_and_reload(
+    hass, sensor_entry, monkeypatch
+):
+    monkeypatch.setattr(
+        "custom_components.sensorbridge_partheland.config_service.MAX_CATALOG_SENSORS_PER_DEVICE", 2
+    )
+    monkeypatch.setattr(sensor, "MAX_CATALOG_SENSORS_PER_DEVICE", 2)
+    entry = sensor_entry.entry
+    registry = er.async_get(hass)
+    sensor_entry.api.return_value = [_station("station", "humidity")]
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert set(entry.data[CONF_DEVICE_METADATA]["station"]["sensors"]) == {
+        "temperature", "humidity"
+    }
+
+    sensor_entry.api.return_value = [_station("station", "pressure")]
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert set(entry.data[CONF_DEVICE_METADATA]["station"]["sensors"]) == {
+        "temperature", "humidity"
+    }
+
+    # Auch ein älterer Eintrag ohne vollständig gespeicherten Katalogstand
+    # darf bei bereits belegter Registry keine weiteren Sensoren anlegen.
+    restarted_service = ConfigService(hass)
+    assert [
+        entity.unique_id
+        for entity in await sensor.create_device_entities(
+            sensor_entry.coordinator, "station", restarted_service
+        )
+    ] == ["station___device_meta"]
+    assert registry.async_get_entity_id("sensor", DOMAIN, "station_pressure") is None
+    assert registry.async_get_entity_id("sensor", DOMAIN, "station_temperature") is not None
+    assert registry.async_get_entity_id("sensor", DOMAIN, "station_humidity") is not None
+
+
 async def test_unload_cancels_pending_catalog_request(hass, sensor_entry):
     started = asyncio.Event()
     cancelled = asyncio.Event()

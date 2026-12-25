@@ -272,6 +272,7 @@ async def test_geobox_coordinator_reuses_etag_payload_on_not_modified(
             self.headers = []
 
         def get(self, *args, **kwargs):
+            assert kwargs["allow_redirects"] is False
             assert kwargs["auto_decompress"] is False
             self.headers.append(kwargs["headers"])
             return next(self.responses)
