@@ -182,6 +182,21 @@ async def async_setup_entry(
                 return
             if device_id not in _active_selection():
                 continue
+            device = metadata[device_id]
+            fields = device.get("sensors", [])
+            if (
+                isinstance(fields, list)
+                and f"{device_id}___device_meta" in added_ids
+                and all(
+                    f"{device_id}_{field}" in added_ids
+                    and er.async_get(hass).async_get_entity_id(
+                        "sensor", DOMAIN, f"{device_id}_{field}"
+                    )
+                    for field in fields
+                    if isinstance(field, str)
+                )
+            ):
+                continue
             new_entities: dict[str, SensorBridgeSensor] = {}
             for entity in await create_device_entities(
                 coordinator, device_id, config_service
@@ -409,14 +424,14 @@ async def _async_remove_excluded_sensor_entities(
             or registry_entry.platform != DOMAIN
         ):
             continue
-        for device_id in sorted(devices, key=len, reverse=True):
-            device = devices[device_id]
+        unique_id = registry_entry.unique_id
+        separator = unique_id.rfind("_")
+        while separator >= 0:
+            device = devices.get(unique_id[:separator])
             if not device:
+                separator = unique_id.rfind("_", 0, separator)
                 continue
-            prefix = f"{device_id}_"
-            if not registry_entry.unique_id.startswith(prefix):
-                continue
-            sensor_name = registry_entry.unique_id.removeprefix(prefix)
+            sensor_name = unique_id[separator + 1:]
             if await config_service.is_catalog_sensor_excluded(
                 device, sensor_name
             ):
