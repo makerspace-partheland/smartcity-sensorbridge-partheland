@@ -205,20 +205,6 @@
       "leaf_temperature": "TEMPERATURE",
       "air_humidity": "HUMIDITY"
     },
-    "icons": {
-      "TEMPERATURE": "mdi:thermometer",
-      "HUMIDITY": "mdi:water-percent",
-      "ATMOSPHERIC_PRESSURE": "mdi:gauge",
-      "PM25": "mdi:air-filter",
-      "PM10": "mdi:air-filter",
-      "ILLUMINANCE": "mdi:brightness-5",
-      "SOUND_PRESSURE": "mdi:volume-high",
-      "IRRADIANCE": "mdi:weather-sunny",
-      "DISTANCE": "mdi:waves",
-      "MOISTURE": "mdi:water-percent",
-      "CONDUCTIVITY": "mdi:lightning-bolt",
-      "default": "mdi:sensor"
-    },
     "device_class_enums": {
       "TEMPERATURE": "SensorDeviceClass.TEMPERATURE",
       "HUMIDITY": "SensorDeviceClass.HUMIDITY",

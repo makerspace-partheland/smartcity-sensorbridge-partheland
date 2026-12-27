@@ -36,8 +36,6 @@ def _sensor_dependencies(hass):
     config_service.get_sensor_names = AsyncMock(
         return_value={"temperature": "Temperatur"}
     )
-    config_service.get_icons = AsyncMock(return_value={})
-    config_service.get_sensor_categories = AsyncMock(return_value={})
     return coordinator, config_service
 
 
@@ -136,7 +134,7 @@ def test_last_seen_attribute_uses_elapsed_time(hass, mocker, elapsed, expected):
 
 
 @pytest.mark.parametrize("names_available", [True, False])
-async def test_name_diagnosis_and_forced_state_update(hass, names_available):
+async def test_initial_sensor_name_and_state(hass, names_available):
     coordinator, service = _sensor_dependencies(hass)
     if not names_available:
         service.get_sensor_names.side_effect = OSError("Namen nicht verfügbar")
@@ -145,65 +143,12 @@ async def test_name_diagnosis_and_forced_state_update(hass, names_available):
     platform = _sensor_platform(hass, entry)
     entity = _temperature_sensor(coordinator, service)
     try:
-        await platform.async_add_entities([entity])
-        assert await entity.test_translation() == {
-            "unique_id": "station_temperature",
-            "translation_key": "temperature",
-            "has_entity_name": True,
-            "current_name": "Temperatur" if names_available else "temperature",
-            "device_name": "Station Brandis",
-            "sensor_name": "temperature",
-        }
         coordinator.data["station"] = {"temperature": 17}
-        await entity.force_name_update()
+        await platform.async_add_entities([entity])
+        assert entity.name == ("Temperatur" if names_available else "temperature")
         assert float(hass.states.get(entity.entity_id).state) == 17
     finally:
         await platform.async_reset()
-
-
-async def test_name_update_reports_when_entity_is_not_attached(hass, caplog):
-    coordinator, service = _sensor_dependencies(hass)
-    entity = _temperature_sensor(coordinator, service)
-    await entity.force_name_update()
-    assert entity.entity_id is None
-    assert any(
-        r.name == sensor_module.__name__ and r.levelno == logging.ERROR
-        and "Fehler beim erzwungenen Name-Update" in r.getMessage()
-        for r in caplog.records
-    )
-
-
-@pytest.mark.parametrize(
-    ("translations", "expected_level", "message"),
-    [
-        ({"component.sensorbridge_partheland.entity.sensor.temperature.name": "Temperatur"},
-         logging.INFO, "Translation gefunden für temperature: Temperatur"),
-        ({"entity": {"sensor": {"temperature": {"name": "Temperatur"}}}},
-         logging.INFO, "Translation gefunden für temperature: Temperatur"),
-        ({"entity": {"sensor": {"temperature": {}}}},
-         logging.WARNING, "Invalid translation structure for temperature"),
-        ({"component.other.entity.sensor.temperature.name": "Fremder Name"},
-         logging.WARNING, "KEINE Translation gefunden für Key: temperature"),
-        (OSError("Laden fehlgeschlagen"), logging.ERROR, "Fehler beim Translation-Test: Laden fehlgeschlagen"),
-    ],
-)
-async def test_translation_lookup_diagnostics(hass, mocker, caplog, translations, expected_level, message):
-    coordinator, service = _sensor_dependencies(hass)
-    entity = _temperature_sensor(coordinator, service)
-    entity.hass = hass
-    hass.config.language = "de"
-    load = mocker.patch("homeassistant.helpers.translation.async_get_translations")
-    if isinstance(translations, OSError):
-        load.side_effect = translations
-    else:
-        load.return_value = translations
-    with caplog.at_level(logging.INFO, logger=sensor_module.__name__):
-        await entity._test_translation_on_add()
-    load.assert_awaited_once_with(hass, "de", "entity", [DOMAIN])
-    assert any(
-        r.name == sensor_module.__name__ and r.levelno == expected_level and message in r.getMessage()
-        for r in caplog.records
-    )
 
 
 @pytest.mark.parametrize(
@@ -225,7 +170,7 @@ async def test_legacy_sensor_keeps_the_name_and_unique_id(hass, field, translati
         config_service,
     )
 
-    await sensor._load_sensor_attributes()
+    await sensor._load_sensor_name()
 
     assert sensor.translation_key == translation_key
     assert sensor.unique_id == f"station_{field}"
@@ -302,7 +247,6 @@ async def test_hourly_parthe_status_uses_station_timeout_and_transport_state(has
     mqtt.topic_confirmed_at.return_value = 40_000
     coordinator = SensorBridgeCoordinator(
         hass, entry, config, mqtt, Mock(),
-        Mock(create_entities_for_device=AsyncMock(return_value=[])),
         Mock(handle_error=AsyncMock()),
     )
     meta, level = [

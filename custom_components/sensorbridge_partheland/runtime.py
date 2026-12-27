@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Set
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,17 @@ from .const import DOMAIN
 if TYPE_CHECKING:
     from .config_service import ConfigService
     from .coordinator import SensorBridgeCoordinator
+
+
+def split_sensor_id(unique_id: str, device_ids: Set[str]) -> tuple[str, str] | None:
+    """Trennt die längste passende Messstellenkennung vom Feldnamen."""
+    separator = unique_id.rfind("_")
+    while separator >= 0:
+        device_id = unique_id[:separator]
+        if device_id in device_ids:
+            return device_id, unique_id[separator + 1:]
+        separator = unique_id.rfind("_", 0, separator)
+    return None
 
 
 def entry_settings(entry: ConfigEntry) -> dict[str, Any]:

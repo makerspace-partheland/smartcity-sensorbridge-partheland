@@ -215,16 +215,6 @@ def mock_integration_setup(mocker, mock_config_service):
             }
         )
 
-        entity_factory = mocker.AsyncMock()
-        entity_factory.create_sensor_entities = mocker.AsyncMock(
-            return_value=[
-                {
-                    "entity_id": "sensor.naunhof_nr1_temperature",
-                    "name": "Temperature Naunhof Nr1",
-                }
-            ]
-        )
-
         error_handler = mocker.AsyncMock()
         error_handler.handle_error = mocker.AsyncMock()
 
@@ -237,7 +227,6 @@ def mock_integration_setup(mocker, mock_config_service):
         hass.data[DOMAIN]["config_service"] = mock_config_service
         hass.data[DOMAIN]["mqtt_service"] = mqtt_service
         hass.data[DOMAIN]["parser_service"] = parser_service
-        hass.data[DOMAIN]["entity_factory"] = entity_factory
         hass.data[DOMAIN]["error_handler"] = error_handler
         hass.data[DOMAIN]["translation_helper"] = translation_helper
 
@@ -1218,7 +1207,6 @@ async def test_service_integration_functionality(
     assert "config_service" in hass.data[DOMAIN]
     assert "mqtt_service" in hass.data[DOMAIN]
     assert "parser_service" in hass.data[DOMAIN]
-    assert "entity_factory" in hass.data[DOMAIN]
     assert "error_handler" in hass.data[DOMAIN]
     assert "translation_helper" in hass.data[DOMAIN]
 
@@ -1247,12 +1235,6 @@ async def test_service_integration_functionality(
     )
     assert parsed_data is not None
     assert "temperature" in parsed_data
-
-    # Test entity factory functionality
-    entity_factory = hass.data[DOMAIN]["entity_factory"]
-    entities = await entity_factory.create_sensor_entities()
-    assert len(entities) == 1
-    assert "entity_id" in entities[0]
 
 
 async def test_config_flow_device_validation(
@@ -1319,7 +1301,6 @@ async def test_integration_services_interaction(
         "config_service",
         "mqtt_service",
         "parser_service",
-        "entity_factory",
         "error_handler",
         "translation_helper",
     ]

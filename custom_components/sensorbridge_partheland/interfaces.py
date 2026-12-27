@@ -62,10 +62,6 @@ class ConfigServiceProtocol(Protocol):
         """Gibt die Feldzuordnung zurück."""
         ...
 
-    async def get_icons(self) -> Dict[str, str]:
-        """Gibt die Icon-Zuordnung zurück."""
-        ...
-
     async def get_device_class_mapping(
         self,
     ) -> Dict[str, SensorDeviceClass | None]:
@@ -168,33 +164,6 @@ class ParserServiceProtocol(Protocol):
     
     async def get_sensor_data(self, topic: str, payload: Any) -> Optional[Dict[str, Any]]:
         """Extrahiert Sensordaten aus einer Nachricht."""
-        ...
-
-
-class EntityFactoryProtocol(Protocol):
-    """Protocol für Entity Factory Interface."""
-    
-    async def create_sensor_entity(
-        self, 
-        device_id: str, 
-        sensor_name: str, 
-        sensor_data: Dict[str, Any]
-    ) -> Optional[Dict[str, Any]]:
-        """Erstellt eine Sensor-Entity."""
-        ...
-    
-    async def get_device_info(self, device_id: str) -> Optional[Dict[str, Any]]:
-        """Gibt Device-Informationen zurück."""
-        ...
-    
-    async def get_sensor_attributes(self, sensor_name: str) -> Dict[str, Any]:
-        """Gibt Sensor-Attribute zurück."""
-        ...
-
-    async def create_entities_for_device(
-        self, device_id: str, sensor_data: Dict[str, Any]
-    ) -> List[Dict[str, Any]]:
-        """Erstellt Entitätsbeschreibungen für eine Messquelle."""
         ...
 
 

@@ -26,7 +26,6 @@ from custom_components.sensorbridge_partheland.const import (
     DOMAIN,
 )
 from custom_components.sensorbridge_partheland.coordinator import SensorBridgeCoordinator
-from custom_components.sensorbridge_partheland.entity_factory import EntityFactory
 from custom_components.sensorbridge_partheland.error_handler import ErrorHandler
 from custom_components.sensorbridge_partheland.interfaces import MQTTServiceProtocol
 from custom_components.sensorbridge_partheland.parser_service import ParserService
@@ -80,7 +79,6 @@ async def sensor_entry(hass, mocker):
         service,
         mqtt,
         ParserService(hass, service),
-        EntityFactory(hass, service),
         ErrorHandler(hass),
     )
     await coordinator._setup_mqtt_topics()
@@ -503,3 +501,28 @@ async def test_cleanup_uses_longest_existing_station_id(hass):
         {"id": "a_b"}, "c_temperature_value"
     )
     assert registry.async_get(record.entity_id) is None
+
+
+async def test_deselection_during_sensor_creation_skips_current_and_next_station(
+    hass, sensor_entry, mocker
+):
+    entry = sensor_entry.entry
+    sensor_entry.api.return_value = [
+        _station("station", "temperature", "humidity"),
+        _station("removed", "temperature", "humidity"),
+    ]
+    create = sensor.create_device_entities
+
+    async def deselect_during_creation(*args):
+        entities = await create(*args)
+        hass.config_entries.async_update_entry(entry, options={CONF_SELECTED_DEVICES: []})
+        return entities
+
+    mocker.patch.object(sensor, "create_device_entities", side_effect=deselect_during_creation)
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    registry = er.async_get(hass)
+    for station in ("station", "removed"):
+        assert registry.async_get_entity_id("sensor", DOMAIN, f"{station}_humidity") is None
+    assert not entry.data.get(CONF_DEVICE_METADATA)

@@ -22,6 +22,7 @@ from custom_components.sensorbridge_partheland.const import (
     CONF_SELECTED_MEDIAN_ENTITIES,
     DOMAIN,
     EVENT_MQTT_CONNECTED,
+    EVENT_SENSOR_DATA_RECEIVED,
     MAX_MQTT_PAYLOAD_BYTES,
 )
 from custom_components.sensorbridge_partheland.coordinator import (
@@ -123,7 +124,6 @@ def _coordinator(hass, entry, config_service, mqtt_service):
         config_service=config_service,
         mqtt_service=mqtt_service,
         parser_service=Mock(),
-        entity_factory=Mock(),
         error_handler=Mock(handle_error=AsyncMock()),
     )
 
@@ -522,9 +522,7 @@ async def test_mqtt_state_schedules_one_native_save_per_window(hass, mocker):
     )
     entry.add_to_hass(hass)
     coordinator = _coordinator(hass, entry, Mock(), RecoveringMQTTService())
-    coordinator.entity_factory.create_entities_for_device = AsyncMock(
-        return_value=[]
-    )
+    coordinator.config_service.get_device_by_id = AsyncMock(return_value={"id": "LDDS75_Naunhof_1"})
     delayed_save = mocker.spy(coordinator._mqtt_state_store, "async_delay_save")
 
     await coordinator.update_sensor_data("LDDS75_Naunhof_1", {"water_level": 30.1})
@@ -607,7 +605,6 @@ def station_and_median(hass):
     mqtt_service = RecoveringMQTTService()
     mqtt_service.connection_attempts = 1
     coordinator = _coordinator(hass, entry, config, mqtt_service)
-    coordinator.entity_factory.create_entities_for_device = AsyncMock(return_value=[])
     return coordinator
 
 
@@ -657,8 +654,6 @@ async def test_registered_topic_delivers_readings_and_recovers_after_connection_
     coordinator.parser_service.parse_message = AsyncMock(side_effect=[
         None, error, {"device_id": "station", "sensor_data": {"temperature": 0}},
     ])
-    entity = {"entity_id": "sensor.station_temperature", "device_id": "station"}
-    coordinator.entity_factory.create_entities_for_device.return_value = [entity]
     try:
         assert await coordinator.async_start()
         receive = coordinator.mqtt_service.callbacks[topic]
@@ -679,9 +674,6 @@ async def test_registered_topic_delivers_readings_and_recovers_after_connection_
         assert coordinator.last_update_success
         assert coordinator.data == {"station": {"temperature": 0}}
         assert coordinator.get_device_last_seen("station") is not None
-        assert await coordinator.get_entities() == {"sensor.station_temperature": entity}
-        assert await coordinator.get_device_entities("station") == [entity]
-        assert await coordinator.get_device_entities("median") == []
     finally:
         await coordinator.async_shutdown()
 
@@ -701,7 +693,6 @@ async def test_stale_source_needs_a_reading_after_new_subscription(station_and_m
     mqtt_service = RecoveringMQTTService()
     mqtt_service.connection_attempts = 1
     restarted = _coordinator(hass, first.entry, config, mqtt_service)
-    restarted.entity_factory.create_entities_for_device = AsyncMock(return_value=[])
     recovery_message = "Die MQTT-Quelle station ist wieder verfügbar."
     try:
         assert await restarted.async_start()
@@ -1371,3 +1362,40 @@ async def test_resubscription_stops_after_connection_changes(hass, mocker):
     mocker.patch.object(service, "_subscribe_topic", side_effect=subscribe)
     assert await service.restore_subscriptions() is False
     assert len(calls) == 16
+
+
+@pytest.mark.parametrize(
+    ("readings", "devices", "count", "first"),
+    [
+        ({"stamp": "now", "water_level": 0, "temperature": 4.5}, [{"id": "parthe"}], 2, "water_level"),
+        ({"stamp": "now"}, [], 0, None),
+        ({"humidity": 50}, [None], 0, None),
+        ({"humidity": 50}, [["ungültig"]], 0, None),
+        ({"temperature": 2, "humidity": 50}, [OSError("offline"), {"id": "parthe"}], 1, "humidity"),
+    ],
+)
+async def test_received_event_preserves_first_sensor_and_count(
+    hass, station_and_median, readings, devices, count, first
+):
+    coordinator = station_and_median
+    coordinator.config_service.get_device_by_id.side_effect = devices
+    events = []
+
+    @callback
+    def record(event):
+        events.append(dict(event.data))
+
+    remove = hass.bus.async_listen(EVENT_SENSOR_DATA_RECEIVED, record)
+    try:
+        await coordinator.update_sensor_data("Parthe 1", readings)
+        await hass.async_block_till_done()
+        assert coordinator.data["Parthe 1"] == readings
+        assert events == [{
+            "device_id": "Parthe 1",
+            "entity_count": count,
+            "entity_id": f"sensor.parthe_1_{first}" if first else None,
+        }]
+        assert coordinator.config_service.get_device_by_id.await_count == len(devices)
+    finally:
+        remove()
+        await coordinator.async_shutdown()

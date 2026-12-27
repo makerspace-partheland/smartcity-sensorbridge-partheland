@@ -919,7 +919,7 @@ async def test_mqtt_connection_events_are_scoped_to_entry(hass):
     entry = MockConfigEntry(domain=DOMAIN, entry_id="entry-a", data={})
     entry.add_to_hass(hass)
     coordinator = SensorBridgeCoordinator(
-        hass, entry, Mock(), Mock(is_connected=True), Mock(), Mock(), Mock()
+        hass, entry, Mock(), Mock(is_connected=True), Mock(), Mock()
     )
     notify = Mock()
     remove_listener = coordinator.async_add_listener(notify)

@@ -41,12 +41,6 @@ class ConfigService(ConfigServiceProtocol):
             try:
                 _LOGGER.debug("Lade Konfiguration von %s", self._config_path)
 
-                # Prüfe ob Datei existiert
-                if not self._config_path.exists():
-                    _LOGGER.error("Konfigurationsdatei nicht gefunden: %s", self._config_path)
-                    self._config = {}
-                    return self._config
-
                 # Datei asynchron lesen
                 config_content = await self.hass.async_add_executor_job(
                     self._read_config_file
@@ -84,6 +78,9 @@ class ConfigService(ConfigServiceProtocol):
                 else:
                     _LOGGER.debug("Konfiguration erfolgreich geladen")
 
+            except FileNotFoundError:
+                _LOGGER.error("Konfigurationsdatei nicht gefunden: %s", self._config_path)
+                self._config = {}
             except json.JSONDecodeError as e:
                 _LOGGER.error("JSON-Fehler beim Laden der Konfiguration: %s", e)
                 self._config = {}
@@ -415,7 +412,13 @@ class ConfigService(ConfigServiceProtocol):
         self, device: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Erhalte bekannte Messwerte, ohne technische Katalogfelder zu übernehmen."""
-        merged = await self._filter_catalog_sensor_data(device)
+        # Nur bei verketteten früheren Feldnamen ist ein zweiter Abgleich nötig.
+        aliases = await self.get_field_aliases()
+        merged = (
+            await self._filter_catalog_sensor_data(device)
+            if any(aliases.get(name, name) != name for name in device["sensors"])
+            else dict(device)
+        )
         device_id = merged.get("id")
         stored = (
             self._entry_device_metadata.get(device_id, {})
@@ -577,19 +580,6 @@ class ConfigService(ConfigServiceProtocol):
         except Exception as e:
             _LOGGER.warning("Fehler beim Laden der Geräte-Kategorien-Übersetzungen: %s", e)
             return {}
-
-    async def get_icons(self) -> Dict[str, str]:
-        """Gibt die Icon-Mappings zurück."""
-        config = await self.load_config()
-        field_mapping = config.get("field_mapping", {})
-        icons = field_mapping.get("icons")
-        if not isinstance(icons, dict):
-            return {}
-        return {
-            key: value
-            for key, value in icons.items()
-            if isinstance(key, str) and isinstance(value, str)
-        }
 
     async def get_device_class_mapping(
         self,
