@@ -564,3 +564,31 @@ async def test_snapshot_keeps_last_entry_when_station_lookup_returns_no_data(has
 
     snapshot = await service.snapshot_devices(["parthe"])
     assert snapshot == {"parthe": stored}
+
+
+async def test_catalog_refresh_changes_single_device_and_keeps_saved_sensors(hass, mocker):
+    service = ConfigService(hass)
+    service.register_entry_data({"device_metadata": {"station": {
+        "id": "station", "type": "senseBox", "sensors": ["humidity"],
+        "sensor_metadata": {"humidity": {"unit": "%"}},
+    }}})
+    old = {"id": "station", "name": "Alt", "type": "senseBox",
+           "sensors": ["temperature"], "sensor_metadata": {}}
+    new = {"id": "station", "name": "Neu", "type": "senseBox",
+           "sensors": ["pressure"], "sensor_metadata": {}}
+    fetch = mocker.patch.object(DeviceCatalogClient, "async_get_devices", side_effect=[
+        [old], DeviceCatalogError("offline"), [new],
+    ])
+    first = await service.get_device_by_id("station")
+    assert first["name"] == "Alt"
+    assert first["sensors"] == ["temperature", "humidity"]
+    with pytest.raises(DeviceCatalogError):
+        await service.async_get_catalog(force_refresh=True)
+    fallback = await service.get_device_by_id("station")
+    assert fallback["sensors"] == ["humidity"]
+    catalog = await service.async_get_catalog(force_refresh=True)
+    assert catalog[0]["name"] == "Neu"
+    updated = await service.get_device_by_id("station")
+    assert updated["name"] == "Neu"
+    assert updated["sensors"] == ["pressure", "humidity"]
+    assert fetch.await_count == 3
