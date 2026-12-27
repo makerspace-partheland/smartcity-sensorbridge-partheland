@@ -480,3 +480,26 @@ async def test_cleanup_keeps_registered_sensor_when_station_is_missing_from_cata
 
     assert registry.async_get(level.entity_id) is level
     service.is_catalog_sensor_excluded.assert_not_awaited()
+
+
+async def test_cleanup_uses_longest_existing_station_id(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SELECTED_DEVICES: ["a", "a_b", "a_b_c"]})
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    record = registry.async_get_or_create(
+        "sensor", DOMAIN, "a_b_c_temperature_value", config_entry=entry
+    )
+    service = AsyncMock()
+    service.get_device_by_id.side_effect = lambda device_id: {
+        "a": {"id": "a"}, "a_b": {"id": "a_b"}, "a_b_c": None
+    }[device_id]
+    service.is_catalog_sensor_excluded.return_value = True
+
+    await sensor._async_remove_excluded_sensor_entities(
+        hass, entry, ("a", "a_b", "a_b_c"), service
+    )
+
+    service.is_catalog_sensor_excluded.assert_awaited_once_with(
+        {"id": "a_b"}, "c_temperature_value"
+    )
+    assert registry.async_get(record.entity_id) is None

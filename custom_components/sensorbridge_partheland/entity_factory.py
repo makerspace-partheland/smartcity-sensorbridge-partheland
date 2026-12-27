@@ -35,9 +35,19 @@ class EntityFactory(EntityFactoryProtocol):
         sensor_data: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
         """Erstellt eine Sensor-Entity."""
+        device_info = await self.get_device_info(device_id)
+        return await self._create_sensor_entity_with_device(
+            device_id, sensor_name, sensor_data, device_info
+        )
+
+    async def _create_sensor_entity_with_device(
+        self,
+        device_id: str,
+        sensor_name: str,
+        sensor_data: Dict[str, Any],
+        device_info: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
         try:
-            # Device-Info laden
-            device_info = await self.get_device_info(device_id)
             if not device_info:
                 _LOGGER.warning("Keine Device-Info für %s gefunden", device_id)
                 return None
@@ -189,9 +199,14 @@ class EntityFactory(EntityFactoryProtocol):
         entities = []
         
         try:
+            device_info = None
             for sensor_name, sensor_value in sensor_data.items():
                 if isinstance(sensor_value, (int, float)):
-                    entity_config = await self.create_sensor_entity(device_id, sensor_name, sensor_data)
+                    if not device_info:
+                        device_info = await self.get_device_info(device_id)
+                    entity_config = await self._create_sensor_entity_with_device(
+                        device_id, sensor_name, sensor_data, device_info
+                    )
                     if entity_config:
                         entities.append(entity_config)
             

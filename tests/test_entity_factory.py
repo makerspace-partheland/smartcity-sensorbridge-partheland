@@ -123,3 +123,30 @@ async def test_required_entity_fields(hass, config, missing):
         del entity[missing]
     valid = await EntityFactory(hass, config).validate_entity_config(entity)
     assert valid is (missing is None)
+
+
+async def test_multiple_readings_use_current_device_data_for_each_message(hass, config):
+    factory = EntityFactory(hass, config)
+    config.get_device_by_id.side_effect = [{"name": "Alt"}, {"name": "Neu"}]
+
+    first = await factory.create_entities_for_device("station", {"water_level": 1, "temperature": 2})
+    second = await factory.create_entities_for_device("station", {"water_level": 3})
+
+    assert [entity["device_name"] for entity in first] == ["Alt", "Alt"]
+    assert [entity["value"] for entity in first] == [1, 2]
+    assert second[0]["device_name"] == "Neu"
+    assert second[0]["value"] == 3
+    assert config.get_device_by_id.await_count == 2
+
+
+async def test_device_lookup_recovers_between_readings(hass, config):
+    factory = EntityFactory(hass, config)
+    config.get_device_by_id.side_effect = [OSError("offline"), {"name": "Station"}]
+
+    entities = await factory.create_entities_for_device(
+        "station", {"water_level": 1, "temperature": 2}
+    )
+
+    assert len(entities) == 1
+    assert entities[0]["value"] == 2
+    assert entities[0]["device_name"] == "Station"

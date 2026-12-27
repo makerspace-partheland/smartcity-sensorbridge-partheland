@@ -424,14 +424,14 @@ async def _async_remove_excluded_sensor_entities(
             or registry_entry.platform != DOMAIN
         ):
             continue
-        for device_id in sorted(devices, key=len, reverse=True):
-            device = devices[device_id]
+        unique_id = registry_entry.unique_id
+        separator = unique_id.rfind("_")
+        while separator >= 0:
+            device = devices.get(unique_id[:separator])
             if not device:
+                separator = unique_id.rfind("_", 0, separator)
                 continue
-            prefix = f"{device_id}_"
-            if not registry_entry.unique_id.startswith(prefix):
-                continue
-            sensor_name = registry_entry.unique_id.removeprefix(prefix)
+            sensor_name = unique_id[separator + 1:]
             if await config_service.is_catalog_sensor_excluded(
                 device, sensor_name
             ):

@@ -116,7 +116,7 @@ async def _async_legacy_device_metadata(
 
     aliases = await service.get_field_aliases()
     registry = er.async_get(hass)
-    device_ids = sorted(selected_ids, key=len, reverse=True)
+    device_ids = set(selected_ids)
     for registry_entry in registry.entities.values():
         if (
             registry_entry.config_entry_id != config_entry.entry_id
@@ -124,11 +124,14 @@ async def _async_legacy_device_metadata(
             or registry_entry.platform != DOMAIN
         ):
             continue
-        for device_id in device_ids:
-            prefix = f"{device_id}_"
-            if not registry_entry.unique_id.startswith(prefix):
+        unique_id = registry_entry.unique_id
+        separator = unique_id.rfind("_")
+        while separator >= 0:
+            device_id = unique_id[:separator]
+            if device_id not in device_ids:
+                separator = unique_id.rfind("_", 0, separator)
                 continue
-            raw_name = registry_entry.unique_id[len(prefix) :]
+            raw_name = unique_id[separator + 1 :]
             if raw_name == "__device_meta":
                 break
             sensor_name = aliases.get(raw_name, raw_name)

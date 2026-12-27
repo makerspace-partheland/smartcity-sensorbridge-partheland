@@ -33,6 +33,7 @@ class ConfigService(ConfigServiceProtocol):
         self._catalog: Optional[List[Dict[str, Any]]] = None
         self._catalog_error: Optional[DeviceCatalogError] = None
         self._entry_device_metadata: Dict[str, Dict[str, Any]] = {}
+        self._sensor_names_cache: Dict[str, Dict[str, str]] = {}
 
     async def load_config(self) -> Dict[str, Any]:
         """Lädt die Konfiguration asynchron."""
@@ -98,6 +99,14 @@ class ConfigService(ConfigServiceProtocol):
 
     async def async_get_catalog(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Lädt den Gerätekatalog aus der öffentlichen API."""
+        catalog = await self._async_get_raw_catalog(force_refresh=force_refresh)
+        return [
+            await self._filter_catalog_sensor_data(device)
+            for device in catalog
+        ]
+
+    async def _async_get_raw_catalog(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Lädt den Katalog und hält ihn für einzelne Zugriffe bereit."""
         if self._catalog_error is not None and not force_refresh:
             raise self._catalog_error
         if self._catalog is None or force_refresh:
@@ -108,10 +117,7 @@ class ConfigService(ConfigServiceProtocol):
             except DeviceCatalogError as error:
                 self._catalog_error = error
                 raise
-        return [
-            await self._filter_catalog_sensor_data(device)
-            for device in self._catalog
-        ]
+        return self._catalog
 
     async def get_devices(self) -> Dict[str, List[Dict[str, Any]]]:
         """Gibt den vollständigen API-Gerätekatalog gruppiert zurück."""
@@ -380,14 +386,15 @@ class ConfigService(ConfigServiceProtocol):
     async def get_device_by_id(self, device_id: str) -> Optional[Dict[str, Any]]:
         """Gibt ein spezifisches Gerät nach ID zurück."""
         try:
-            catalog = await self.async_get_catalog()
+            catalog = await self._async_get_raw_catalog()
         except DeviceCatalogError:
             catalog = []
 
         for live_device in catalog:
             if live_device.get("id") != device_id:
                 continue
-            return await self._with_stored_sensor_data(live_device)
+            filtered = await self._filter_catalog_sensor_data(live_device)
+            return await self._with_stored_sensor_data(filtered)
 
         stored = self._entry_device_metadata.get(device_id)
         if stored:
@@ -533,11 +540,18 @@ class ConfigService(ConfigServiceProtocol):
     async def get_sensor_names(self) -> Dict[str, str]:
         """Gibt die Sensor-Namen-Übersetzungen zurück."""
         try:
+            language = self.hass.config.language
+            if language in self._sensor_names_cache:
+                return dict(self._sensor_names_cache[language])
             # Nutze den TranslationHelper, um Übersetzungen zu laden
             from .translation_helper import TranslationHelper
 
             translation_helper = TranslationHelper(self.hass)
             sensor_names = await translation_helper.get_sensor_names()
+
+            if sensor_names:
+                self._sensor_names_cache[language] = dict(sensor_names)
+                self.hass.loop.call_soon(self._sensor_names_cache.clear)
 
             _LOGGER.debug("Sensor-Namen geladen: %s", sensor_names)
             return sensor_names
