@@ -356,3 +356,15 @@ def test_selection_filter_preserves_existing_ids_without_exposing_them_as_new():
         "defective",
         "offline",
     ]
+
+
+async def test_catalog_reports_excessive_json_nesting(mocker):
+    response = FakeResponse({})
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.http_response.json.loads",
+        side_effect=RecursionError,
+    )
+
+    with pytest.raises(DeviceCatalogError) as caught:
+        await DeviceCatalogClient(FakeSession(response)).async_get_devices()
+    assert str(caught.value.__cause__) == "JSON-Antwort ist zu tief verschachtelt"

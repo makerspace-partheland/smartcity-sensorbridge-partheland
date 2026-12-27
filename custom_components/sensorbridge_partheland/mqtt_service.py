@@ -34,6 +34,7 @@ from .const import (
 from .interfaces import ConfigServiceProtocol, MQTTServiceProtocol
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_RESUBSCRIPTIONS = 16
 
 
 class MQTTConnectionError(RuntimeError):
@@ -880,18 +881,35 @@ class MQTTService(MQTTServiceProtocol):
                 return False
             if not self._callbacks:
                 return True
-            success = True
-            for topic in list(self._callbacks.keys()):
+            client, generation = self.client, self._connection_generation
+
+            async def subscribe_pending(topic: str) -> bool:
                 try:
                     if topic not in self._active_subscriptions:
                         await self._subscribe_topic(topic)
+                    return True
                 except (MQTTConnectionError, MQTTSubscriptionError) as err:
-                    success = False
                     _LOGGER.debug("MQTT-Abonnement für %s fehlgeschlagen: %s", topic, err)
                 except Exception:
-                    success = False
                     _LOGGER.exception("Unerwarteter Fehler beim Abonnieren von %s", topic)
-            return success and self.subscriptions_ready
+                return False
+
+            topics = [topic for topic in self._callbacks if topic not in self._active_subscriptions]
+            success = True
+            for start in range(0, len(topics), _MAX_RESUBSCRIPTIONS):
+                if (self.client is not client or self._connection_generation != generation
+                        or not self._connected or self._stopping):
+                    return False
+                batch = topics[start:start + _MAX_RESUBSCRIPTIONS]
+                if len(batch) == 1:
+                    results = [await subscribe_pending(batch[0])]
+                else:
+                    results = await asyncio.gather(*(subscribe_pending(topic) for topic in batch))
+                success = all(results) and success
+            return (success and self.client is client
+                    and self._connection_generation == generation
+                    and self._connected and not self._stopping
+                    and self.subscriptions_ready)
 
     async def _execute_callback_safe(
         self,

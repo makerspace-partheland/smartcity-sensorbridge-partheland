@@ -1282,3 +1282,92 @@ async def test_partial_reconnect_notifies_active_topics(hass, reject):
     assert events == [{"entry_id": "partial-reconnect"}]
     assert service.is_topic_active(topics[0])
     assert not service.is_topic_active(topics[1])
+
+
+async def test_resubscription_limits_concurrency_and_retries_rejections(hass, mocker):
+    service = MQTTService(hass, Mock(), "entry-a")
+    service.client = Mock()
+    service._connected = True
+    service._callbacks = {f"topic/{i}": Mock() for i in range(40)}
+    pending = 0
+    peak = 0
+    attempts = []
+
+    async def subscribe(topic):
+        nonlocal pending, peak
+        pending += 1
+        peak = max(peak, pending)
+        attempts.append(topic)
+        await asyncio.sleep(0)
+        pending -= 1
+        if topic == "topic/7":
+            raise MQTTSubscriptionError("abgelehnt")
+        service._active_subscriptions.add(topic)
+
+    mocker.patch.object(service, "_subscribe_topic", side_effect=subscribe)
+    assert await service.restore_subscriptions() is False
+    assert peak == 16
+    assert len(attempts) == 40
+    assert "topic/7" not in service._active_subscriptions
+
+    async def accept(topic):
+        service._active_subscriptions.add(topic)
+    mocker.patch.object(service, "_subscribe_topic", side_effect=accept)
+    assert await service.restore_subscriptions() is True
+
+
+async def test_cancelling_resubscription_cancels_pending_subscriptions(hass, mocker):
+    service = MQTTService(hass, Mock(), "entry-a")
+    service.client = Mock()
+    service._connected = True
+    service._callbacks = {f"topic/{i}": Mock() for i in range(20)}
+    entered = asyncio.Event()
+    cancelled = []
+
+    async def subscribe(topic):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(topic)
+
+    mocker.patch.object(service, "_subscribe_topic", side_effect=subscribe)
+    task = asyncio.create_task(service.restore_subscriptions())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(cancelled) == 16
+    assert not service._subscription_lock.locked()
+
+
+async def test_resubscription_matches_reverse_acknowledgements(hass):
+    service = MQTTService(hass, Mock(), "entry-a")
+    client = Mock()
+    client.subscribe.side_effect = [(mqtt.MQTT_ERR_SUCCESS, i) for i in range(1, 4)]
+    service.client = client
+    service._connected = True
+    service._callbacks = {f"topic/{i}": Mock() for i in range(3)}
+    task = asyncio.create_task(service.restore_subscriptions())
+    await _wait_for_subscribe_calls(client, 3)
+    for mid in (3, 2, 1):
+        await _wait_for_subscription_waiter(service, mid)
+        service._on_subscribe(client, None, mid, [0])
+    assert await task is True
+    assert service._active_subscriptions == set(service._callbacks)
+
+
+async def test_resubscription_stops_after_connection_changes(hass, mocker):
+    service = MQTTService(hass, Mock(), "entry-a")
+    service.client = Mock()
+    service._connected = True
+    service._callbacks = {f"topic/{i}": Mock() for i in range(20)}
+    calls = []
+
+    async def subscribe(topic):
+        calls.append(topic)
+        service._connection_generation += 1
+
+    mocker.patch.object(service, "_subscribe_topic", side_effect=subscribe)
+    assert await service.restore_subscriptions() is False
+    assert len(calls) == 16
