@@ -1990,6 +1990,27 @@ async def test_migration_snapshots_api_metadata_and_legacy_sensors(
     assert CONF_SELECTED_DEVICES not in entry.data
 
 
+async def test_legacy_migration_uses_longest_station_id_and_aliases(hass, mocker):
+    from homeassistant.helpers import entity_registry as er
+    from pytest_homeassistant.common import MockConfigEntry
+    from custom_components.sensorbridge_partheland import _async_legacy_device_metadata
+    from custom_components.sensorbridge_partheland.api_client import DeviceCatalogError
+
+    entry = MockConfigEntry(domain=DOMAIN, data={}, version=1)
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    for unique_id in ("a_b_Temperatur", "a_b___device_meta", "a_humidity", "unknown_pressure"):
+        registry.async_get_or_create("sensor", DOMAIN, unique_id, config_entry=entry)
+    mocker.patch(
+        "custom_components.sensorbridge_partheland.config_service.ConfigService.async_get_catalog",
+        side_effect=DeviceCatalogError("offline"),
+    )
+    result = await _async_legacy_device_metadata(hass, entry, ["a", "a_b"])
+    assert result["a"]["sensors"] == ["humidity"]
+    assert result["a_b"]["sensors"] == ["temperature"]
+    assert set(result) == {"a", "a_b"}
+
+
 async def test_migration_loads_existing_entry_without_api(hass: HomeAssistant, mocker):
     from homeassistant.helpers import entity_registry as er
     from pytest_homeassistant.common import MockConfigEntry
