@@ -33,6 +33,7 @@ class ConfigService(ConfigServiceProtocol):
         self._catalog: Optional[List[Dict[str, Any]]] = None
         self._catalog_error: Optional[DeviceCatalogError] = None
         self._entry_device_metadata: Dict[str, Dict[str, Any]] = {}
+        self._sensor_names_cache: Dict[str, Dict[str, str]] = {}
 
     async def load_config(self) -> Dict[str, Any]:
         """Lädt die Konfiguration asynchron."""
@@ -533,11 +534,18 @@ class ConfigService(ConfigServiceProtocol):
     async def get_sensor_names(self) -> Dict[str, str]:
         """Gibt die Sensor-Namen-Übersetzungen zurück."""
         try:
+            language = self.hass.config.language
+            if language in self._sensor_names_cache:
+                return dict(self._sensor_names_cache[language])
             # Nutze den TranslationHelper, um Übersetzungen zu laden
             from .translation_helper import TranslationHelper
 
             translation_helper = TranslationHelper(self.hass)
             sensor_names = await translation_helper.get_sensor_names()
+
+            if sensor_names:
+                self._sensor_names_cache[language] = dict(sensor_names)
+                self.hass.loop.call_soon(self._sensor_names_cache.clear)
 
             _LOGGER.debug("Sensor-Namen geladen: %s", sensor_names)
             return sensor_names

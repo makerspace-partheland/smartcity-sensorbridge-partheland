@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -204,6 +205,28 @@ async def test_sensor_names_follow_the_home_assistant_system_language(hass):
     assert german_names["soil_conductivity"] == "Bodenleitfähigkeit"
     assert english_names["water_level"] == "Water Level"
     assert english_names["soil_conductivity"] == "Soil Conductivity"
+
+
+async def test_sensor_names_retry_and_return_independent_results(hass, mocker):
+    service = ConfigService(hass)
+    hass.config.language = "de"
+    fetch = mocker.patch.object(
+        TranslationHelper, "get_sensor_names",
+        side_effect=[{}, {"temperature": "Temperatur"}, {"temperature": "Temperature"},
+                     {"temperature": "Neue Temperatur"}],
+    )
+    assert await service.get_sensor_names() == {}
+    names = await service.get_sensor_names()
+    names["temperature"] = "Verändert"
+    assert await service.get_sensor_names() == {"temperature": "Temperatur"}
+    hass.config.language = "en"
+    assert await service.get_sensor_names() == {"temperature": "Temperature"}
+    hass.config.language = "de"
+    assert await service.get_sensor_names() == {"temperature": "Temperatur"}
+    assert fetch.await_count == 3
+    await asyncio.sleep(0)
+    assert await service.get_sensor_names() == {"temperature": "Neue Temperatur"}
+    assert fetch.await_count == 4
 
 
 async def test_device_categories_follow_the_home_assistant_system_language(hass):
