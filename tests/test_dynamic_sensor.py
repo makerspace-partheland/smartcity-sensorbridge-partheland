@@ -222,6 +222,23 @@ async def test_optional_sensors_preserve_user_choices_on_reload(hass, sensor_ent
         assert (hass.states.get(entity_id) is None) == (before[field] is not None)
 
 
+async def test_catalog_refresh_skips_only_fully_registered_stations(hass, sensor_entry, mocker):
+    create = mocker.spy(sensor, "create_device_entities")
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert create.await_count == 0
+
+    sensor_entry.api.return_value = [
+        _station("station", "temperature", "humidity"),
+        _station("removed", "temperature"),
+    ]
+    sensor_entry.refresh()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert create.await_count == 1
+    registry = er.async_get(hass)
+    assert registry.async_get_entity_id("sensor", DOMAIN, "station_humidity") is not None
+
+
 async def test_catalog_adds_new_fields_and_keeps_recent_fields_after_an_outage(
     hass, sensor_entry
 ):

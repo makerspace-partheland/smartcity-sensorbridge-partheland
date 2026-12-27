@@ -182,6 +182,21 @@ async def async_setup_entry(
                 return
             if device_id not in _active_selection():
                 continue
+            device = metadata[device_id]
+            fields = device.get("sensors", [])
+            if (
+                isinstance(fields, list)
+                and f"{device_id}___device_meta" in added_ids
+                and all(
+                    f"{device_id}_{field}" in added_ids
+                    and er.async_get(hass).async_get_entity_id(
+                        "sensor", DOMAIN, f"{device_id}_{field}"
+                    )
+                    for field in fields
+                    if isinstance(field, str)
+                )
+            ):
+                continue
             new_entities: dict[str, SensorBridgeSensor] = {}
             for entity in await create_device_entities(
                 coordinator, device_id, config_service
