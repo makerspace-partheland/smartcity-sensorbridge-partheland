@@ -98,6 +98,14 @@ class ConfigService(ConfigServiceProtocol):
 
     async def async_get_catalog(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
         """Lädt den Gerätekatalog aus der öffentlichen API."""
+        catalog = await self._async_get_raw_catalog(force_refresh=force_refresh)
+        return [
+            await self._filter_catalog_sensor_data(device)
+            for device in catalog
+        ]
+
+    async def _async_get_raw_catalog(self, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        """Lädt den Katalog und hält ihn für einzelne Zugriffe bereit."""
         if self._catalog_error is not None and not force_refresh:
             raise self._catalog_error
         if self._catalog is None or force_refresh:
@@ -108,10 +116,7 @@ class ConfigService(ConfigServiceProtocol):
             except DeviceCatalogError as error:
                 self._catalog_error = error
                 raise
-        return [
-            await self._filter_catalog_sensor_data(device)
-            for device in self._catalog
-        ]
+        return self._catalog
 
     async def get_devices(self) -> Dict[str, List[Dict[str, Any]]]:
         """Gibt den vollständigen API-Gerätekatalog gruppiert zurück."""
@@ -380,14 +385,15 @@ class ConfigService(ConfigServiceProtocol):
     async def get_device_by_id(self, device_id: str) -> Optional[Dict[str, Any]]:
         """Gibt ein spezifisches Gerät nach ID zurück."""
         try:
-            catalog = await self.async_get_catalog()
+            catalog = await self._async_get_raw_catalog()
         except DeviceCatalogError:
             catalog = []
 
         for live_device in catalog:
             if live_device.get("id") != device_id:
                 continue
-            return await self._with_stored_sensor_data(live_device)
+            filtered = await self._filter_catalog_sensor_data(live_device)
+            return await self._with_stored_sensor_data(filtered)
 
         stored = self._entry_device_metadata.get(device_id)
         if stored:

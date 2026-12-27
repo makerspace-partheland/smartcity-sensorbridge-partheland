@@ -1955,7 +1955,7 @@ async def test_migration_snapshots_api_metadata_and_legacy_sensors(
         config_entry=entry,
     )
     mocker.patch(
-        "custom_components.sensorbridge_partheland.config_service.ConfigService.async_get_catalog",
+        "custom_components.sensorbridge_partheland.config_service.DeviceCatalogClient.async_get_devices",
         new=mocker.AsyncMock(
             return_value=[
                 {
@@ -2012,7 +2012,7 @@ async def test_migration_loads_existing_entry_without_api(hass: HomeAssistant, m
         config_entry=entry,
     )
     mocker.patch(
-        "custom_components.sensorbridge_partheland.config_service.ConfigService.async_get_catalog",
+        "custom_components.sensorbridge_partheland.config_service.DeviceCatalogClient.async_get_devices",
         new=mocker.AsyncMock(side_effect=DeviceCatalogError("offline")),
     )
     mocker.patch(
@@ -2058,7 +2058,7 @@ async def test_migration_of_version_two_keeps_cached_metadata_and_existing_optio
     )
     entry.add_to_hass(hass)
     request_catalog = mocker.patch(
-        "custom_components.sensorbridge_partheland.config_service.ConfigService.async_get_catalog",
+        "custom_components.sensorbridge_partheland.config_service.DeviceCatalogClient.async_get_devices",
         new=mocker.AsyncMock(),
     )
     mocker.patch(
