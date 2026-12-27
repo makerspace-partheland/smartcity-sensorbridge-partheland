@@ -3,6 +3,3 @@
 
 # MQTT client library
 paho-mqtt==2.1.0
-
-# Async file I/O
-aiofiles>=23.0.0

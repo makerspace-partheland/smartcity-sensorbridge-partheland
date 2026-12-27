@@ -19,6 +19,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import slugify
 
 from .mqtt_service import MQTTConnectionError, MQTTSubscriptionError
 from .runtime import availability_log_state, entry_settings
@@ -44,7 +45,6 @@ from .precipitation import (
 from .interfaces import (
     ConfigServiceProtocol,
     CoordinatorProtocol,
-    EntityFactoryProtocol,
     ErrorHandlerProtocol,
     MQTTServiceProtocol,
     ParserServiceProtocol,
@@ -135,7 +135,6 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         config_service: ConfigServiceProtocol,
         mqtt_service: MQTTServiceProtocol,
         parser_service: ParserServiceProtocol,
-        entity_factory: EntityFactoryProtocol,
         error_handler: ErrorHandlerProtocol
     ) -> None:
         """Initialisiert den Coordinator."""
@@ -154,7 +153,6 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         self.config_service = config_service
         self.mqtt_service = mqtt_service
         self.parser_service = parser_service
-        self.entity_factory = entity_factory
         self.error_handler = error_handler
         
         # Konfiguration
@@ -164,7 +162,6 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         
         # Daten-Storage
         self._sensor_data: Dict[str, Dict[str, Any]] = {}
-        self._entities: Dict[str, Dict[str, Any]] = {}
         self._mqtt_sources: dict[str, _MqttSource] = {}
         self._logged_outages = availability_log_state(hass, entry.entry_id)
         self._mqtt_topics: List[str] = []
@@ -182,7 +179,6 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         self._per_type_stale: Dict[str, int] = {}
         self._per_device_stale: Dict[str, int] = {}
         self._mqtt_unsubs: List[Any] = []
-        self._ha_entity_ids_by_device: Dict[str, set[str]] = {}
         self._base_shutdown_complete = False
         self._mqtt_disconnect_complete = False
         
@@ -314,6 +310,28 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
 
         _LOGGER.info("Coordinator erfolgreich beendet")
     
+    async def _logbook_fields(
+        self, device_id: str, sensor_data: dict[str, Any]
+    ) -> tuple[int, str | None]:
+        """Ermittelt Anzahl und erste Sensor-ID für das Empfangsereignis."""
+        count = 0
+        first_id = None
+        for field, value in sensor_data.items():
+            if not isinstance(value, (int, float)):
+                continue
+            if first_id is None:
+                # Nach einem fehlgeschlagenen Abruf das nächste Feld erneut versuchen.
+                try:
+                    device = await self.config_service.get_device_by_id(device_id)
+                except Exception as err:
+                    _LOGGER.error("Fehler beim Laden der Geräteinfo für %s: %s", device_id, err)
+                    continue
+                if not isinstance(device, dict) or not device:
+                    continue
+                first_id = f"sensor.{slugify(device_id)}_{slugify(field)}"
+            count += 1
+        return count, first_id
+
     async def update_sensor_data(self, device_id: str, sensor_data: Dict[str, Any]) -> None:
         """Aktualisiert Sensordaten."""
         try:
@@ -338,19 +356,14 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
                     _MQTT_STATE_SAVE_DELAY,
                 )
             
-            # Entities erstellen/aktualisieren
-            entities = await self.entity_factory.create_entities_for_device(device_id, sensor_data)
-            for entity in entities:
-                entity_id = entity["entity_id"]
-                self._entities[entity_id] = entity
-            
-            # Event auslösen – KEINE Home Assistant internen Objekte anhängen
-            representative_entity_id = entities[0]["entity_id"] if entities else None
+            entity_count, representative_entity_id = await self._logbook_fields(
+                device_id, sensor_data
+            )
             self.hass.bus.async_fire(
                 EVENT_SENSOR_DATA_RECEIVED,
                 {
                     "device_id": device_id,
-                    "entity_count": len(entities),
+                    "entity_count": entity_count,
                     "entity_id": representative_entity_id,
                 },
             )
@@ -636,30 +649,6 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         if needs_prune:
             await self._mqtt_state_store.async_save(self._serialize_mqtt_state())
 
-    def _find_representative_entity_id(self, device_id: str) -> Optional[str]:
-        """Findet eine beliebige Entity-ID, die zu einem Gerät gehört."""
-        try:
-            # Bevorzugt echte HA-Entity-IDs, die sich registriert haben
-            ids = self._ha_entity_ids_by_device.get(device_id)
-            if ids:
-                for ent_id in ids:
-                    return ent_id
-            for ent_id, ent in self._entities.items():
-                if ent.get("device_id") == device_id:
-                    return ent_id
-        except Exception:
-            pass
-        return None
-
-    def register_ha_entity_for_device(self, device_id: str, entity_id: str) -> None:
-        """Registriert die echte HA-Entity-ID für ein Gerät (für Logbuch-Zuordnung)."""
-        try:
-            if device_id not in self._ha_entity_ids_by_device:
-                self._ha_entity_ids_by_device[device_id] = set()
-            self._ha_entity_ids_by_device[device_id].add(entity_id)
-        except Exception:
-            pass
-    
     async def _setup_mqtt_topics(self) -> None:
         """Richtet MQTT-Topics ein."""
         sources = await _async_mqtt_sources(
@@ -740,20 +729,6 @@ class SensorBridgeCoordinator(DataUpdateCoordinator, CoordinatorProtocol):
         except Exception as e:
             await self.error_handler.handle_error(e, f"Handle MQTT Message: {topic}")
     
-    async def get_entities(self) -> Dict[str, Dict[str, Any]]:
-        """Gibt alle Entities zurück."""
-        return self._entities
-    
-    async def get_device_entities(self, device_id: str) -> List[Dict[str, Any]]:
-        """Gibt Entities für ein spezifisches Gerät zurück."""
-        device_entities = []
-        
-        for entity_id, entity_data in self._entities.items():
-            if entity_data.get("device_id") == device_id:
-                device_entities.append(entity_data)
-        
-        return device_entities 
-
 
 class _SupplementalSourceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Protokolliert die Erreichbarkeit einer Zusatzquelle einmal je Übergang."""

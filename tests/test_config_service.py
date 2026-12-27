@@ -447,10 +447,9 @@ async def test_malformed_config_sections_supply_no_settings(configured_service):
     assert await service.get_field_aliases() == {}
 
 
-async def test_invalid_icon_mapping_and_median_entries(configured_service):
+async def test_invalid_median_entries(configured_service):
     median = {"id": "median_Brandis", "location": "Brandis", "name": "Median Brandis"}
-    service = configured_service(field_mapping={"icons": []}, median_entities=[None, median])
-    assert await service.get_icons() == {}
+    service = configured_service(median_entities=[None, median])
     assert await service.get_median_entities() == [{**median, "type": "median"}]
     assert await service.get_median_by_id("nicht_vorhanden") is None
 
@@ -592,3 +591,14 @@ async def test_catalog_refresh_changes_single_device_and_keeps_saved_sensors(has
     assert updated["name"] == "Neu"
     assert updated["sensors"] == ["pressure", "humidity"]
     assert fetch.await_count == 3
+
+
+async def test_catalog_keeps_metadata_for_chained_field_aliases(configured_service):
+    service = configured_service(field_aliases={"old": "middle", "middle": "temperature"})
+    service._catalog = [{
+        "id": "station", "type": "senseBox", "sensors": ["old"],
+        "sensor_metadata": {"old": {"unit": "°C"}},
+    }]
+    device = await service.get_device_by_id("station")
+    assert device["sensors"] == ["temperature"]
+    assert device["sensor_metadata"] == {"temperature": {"unit": "°C"}}

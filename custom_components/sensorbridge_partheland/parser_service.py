@@ -32,7 +32,6 @@ class ParserService(ParserServiceProtocol):
         self.hass = hass
         self.config_service = config_service
         self._parsing_config: Optional[Dict[str, Any]] = None
-        self._field_mapping: Optional[Dict[str, Any]] = None
 
     async def parse_message(self, topic: str, payload: Any) -> Optional[Dict[str, Any]]:
         """Parst eine MQTT-Nachricht."""

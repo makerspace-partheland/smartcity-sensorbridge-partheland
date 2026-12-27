@@ -46,7 +46,6 @@ from .const import (
     PLATFORMS,
     SELECTION_OPTION_KEYS,
 )
-from .entity_factory import EntityFactory
 from .error_handler import ErrorHandler
 from .mqtt_service import MQTTService
 from .parser_service import ParserService
@@ -55,6 +54,7 @@ from .runtime import (
     SensorBridgeRuntimeData,
     clear_availability_log_state,
     entry_settings,
+    split_sensor_id,
 )
 from .translation_helper import sensor_names_from_translations
 
@@ -124,22 +124,16 @@ async def _async_legacy_device_metadata(
             or registry_entry.platform != DOMAIN
         ):
             continue
-        unique_id = registry_entry.unique_id
-        separator = unique_id.rfind("_")
-        while separator >= 0:
-            device_id = unique_id[:separator]
-            if device_id not in device_ids:
-                separator = unique_id.rfind("_", 0, separator)
-                continue
-            raw_name = unique_id[separator + 1 :]
-            if raw_name == "__device_meta":
-                break
-            sensor_name = aliases.get(raw_name, raw_name)
-            sensors = metadata[device_id].setdefault("sensors", [])
-            if sensor_name not in sensors:
-                sensors.append(sensor_name)
-            break
-
+        match = split_sensor_id(registry_entry.unique_id, device_ids)
+        if match is None:
+            continue
+        device_id, raw_name = match
+        if raw_name == "__device_meta":
+            continue
+        sensor_name = aliases.get(raw_name, raw_name)
+        sensors = metadata[device_id].setdefault("sensors", [])
+        if sensor_name not in sensors:
+            sensors.append(sensor_name)
     return metadata
 
 
@@ -176,7 +170,6 @@ async def _async_create_runtime(
 
     mqtt_service = MQTTService(hass, config_service, entry.entry_id)
     parser_service = ParserService(hass, config_service)
-    entity_factory = EntityFactory(hass, config_service)
     error_handler = ErrorHandler(hass)
 
     from .coordinator import SensorBridgeCoordinator
@@ -187,7 +180,6 @@ async def _async_create_runtime(
         config_service=config_service,
         mqtt_service=mqtt_service,
         parser_service=parser_service,
-        entity_factory=entity_factory,
         error_handler=error_handler,
     )
     return SensorBridgeRuntimeData(

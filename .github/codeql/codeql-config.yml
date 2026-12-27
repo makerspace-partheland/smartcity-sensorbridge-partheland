@@ -72,5 +72,4 @@ python:
   packages:
     - "paho-mqtt"
     - "aiohttp"
-    - "aiofiles"
     - "homeassistant" 

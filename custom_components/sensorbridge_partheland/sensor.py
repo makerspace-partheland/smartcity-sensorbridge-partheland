@@ -39,7 +39,7 @@ from .const import (
 )
 from .coordinator import SensorBridgeCoordinator
 from .interfaces import ConfigServiceProtocol
-from .runtime import SensorBridgeConfigEntry, entry_settings
+from .runtime import SensorBridgeConfigEntry, entry_settings, split_sensor_id
 from .translation_helper import sensor_translation_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -176,11 +176,12 @@ async def async_setup_entry(
         if not _platform_active():
             return
         metadata = await config_service.snapshot_devices(_active_selection())
+        active_ids = set(_active_selection())
         discovered_devices = {}
         for device_id in metadata:
             if not _platform_active():
                 return
-            if device_id not in _active_selection():
+            if device_id not in active_ids:
                 continue
             device = metadata[device_id]
             fields = device.get("sensors", [])
@@ -206,7 +207,8 @@ async def async_setup_entry(
                     new_entities.setdefault(unique_id, entity)
             if not _platform_active():
                 return
-            if new_entities and device_id in _active_selection():
+            active_ids = set(_active_selection())
+            if new_entities and device_id in active_ids:
                 async_add_entities(list(new_entities.values()))
                 added_ids.update(new_entities)
                 discovered_devices[device_id] = metadata[device_id]
@@ -408,10 +410,11 @@ async def _async_remove_excluded_sensor_entities(
     """Entfernt früher angelegte technische Katalogfelder aus der Registry."""
     registry = er.async_get(hass)
     try:
-        devices = {
-            device_id: await config_service.get_device_by_id(device_id)
-            for device_id in selected_devices
-        }
+        devices = {}
+        for device_id in selected_devices:
+            device = await config_service.get_device_by_id(device_id)
+            if device:
+                devices[device_id] = device
     except Exception as err:
         _LOGGER.debug("Katalogfelder konnten nicht aufgeräumt werden: %s", err)
         return
@@ -424,19 +427,12 @@ async def _async_remove_excluded_sensor_entities(
             or registry_entry.platform != DOMAIN
         ):
             continue
-        unique_id = registry_entry.unique_id
-        separator = unique_id.rfind("_")
-        while separator >= 0:
-            device = devices.get(unique_id[:separator])
-            if not device:
-                separator = unique_id.rfind("_", 0, separator)
-                continue
-            sensor_name = unique_id[separator + 1:]
-            if await config_service.is_catalog_sensor_excluded(
-                device, sensor_name
-            ):
-                registry.async_remove(registry_entry.entity_id)
-            break
+        match = split_sensor_id(registry_entry.unique_id, devices.keys())
+        if match is None:
+            continue
+        device_id, sensor_name = match
+        if await config_service.is_catalog_sensor_excluded(devices[device_id], sensor_name):
+            registry.async_remove(registry_entry.entity_id)
 
 
 async def create_median_entities(
@@ -556,8 +552,7 @@ class SensorBridgeSensor(SensorEntity):
 
         # Mit `has_entity_name=True` stellt Home Assistant den Gerätenamen
         # automatisch voran. Der Vorschlag enthält deshalb nur den Sensornamen.
-        object_id = slugify(sensor_name)
-        self._suggested_object_id = object_id
+        self._suggested_object_id = slugify(sensor_name)
 
         self._attr_has_entity_name = True
 
@@ -595,16 +590,6 @@ class SensorBridgeSensor(SensorEntity):
 
         self._attr_device_info = DeviceInfo(**device_info_kwargs)
 
-        _LOGGER.info("=== SENSOR CREATION DEBUG ===")
-        _LOGGER.info("Created sensor: %s", self._attr_unique_id)
-        _LOGGER.info("suggested_object_id: %s | entity_id(now): %s", object_id, getattr(self, "entity_id", None))
-        _LOGGER.info("translation_key: %s", self._attr_translation_key)
-        _LOGGER.info("has_entity_name: %s", self._attr_has_entity_name)
-        _LOGGER.info("device_name: %s", device_name)
-        _LOGGER.info("sensor_name: %s", sensor_name)
-
-        # Debug-Translation-Test nicht automatisch ausführen
-
     @property
     @override
     def suggested_object_id(self) -> str | None:
@@ -615,34 +600,9 @@ class SensorBridgeSensor(SensorEntity):
         """Wird aufgerufen wenn Entity zu Home Assistant hinzugefügt wird."""
         await super().async_added_to_hass()
 
-        # Hass-Referenz setzen
-        self.hass = self.coordinator.hass
-        # Kein automatischer Translation-Test (reduziert Log-Lärm)
-
-        # Sensor-Attribute laden
-        await self._load_sensor_attributes()
-
-        # Repräsentative HA-Entity dem Coordinator melden (für Logbuch-Zuordnung)
-        try:
-            device_id = self.entity_data.get("device_id")
-            if device_id and hasattr(self.coordinator, "register_ha_entity_for_device"):
-                self.coordinator.register_ha_entity_for_device(device_id, self.entity_id)
-        except Exception:
-            pass
-
-        # Coordinator-Update-Callback registrieren
+        await self._load_sensor_name()
         self.async_on_remove(
             self.coordinator.async_add_listener(self.async_write_ha_state)
-        )
-
-        # Initialen State sofort schreiben, damit neue State-Texte (z. B. Deutsch) direkt sichtbar sind
-        try:
-            self.async_write_ha_state()
-        except Exception:
-            pass
-
-        _LOGGER.debug(
-            "SensorBridge sensor added to hass: %s", self._attr_unique_id
         )
 
     async def async_prepare_measurement(self) -> None:
@@ -658,47 +618,16 @@ class SensorBridgeSensor(SensorEntity):
         if isinstance(class_name, str) and class_name:
             self._attr_device_class = await self._get_device_class(class_name)
 
-    async def _load_sensor_attributes(self) -> None:
-        """Lädt die Sensor-Attribute aus der Konfiguration."""
+    async def _load_sensor_name(self) -> None:
+        """Lädt den Sensornamen in der Systemsprache von Home Assistant."""
+        raw_name = self.entity_data.get("sensor_type")
+        self._attr_name = raw_name if isinstance(raw_name, str) else ""
         try:
-            raw_sensor_name = self.entity_data.get("sensor_type", "")
-            sensor_name = (
-                raw_sensor_name if isinstance(raw_sensor_name, str) else ""
-            )
-            device_class_str = self._attr_device_class.name if self._attr_device_class else None
-
-            # Home Assistant speichert den übersetzten Originalnamen in der
-            # Entity-Registry. Daher richtet sich die Benennung nach der
-            # Systemsprache der Instanz.
-            try:
-                sensor_names = await self.config_service.get_sensor_names()
-                translation_key = self._attr_translation_key
-                translated = (
-                    sensor_names.get(translation_key)
-                    if isinstance(translation_key, str)
-                    else None
-                )
-                self._attr_name = translated or sensor_name
-            except Exception as name_err:
-                _LOGGER.debug("Konnte übersetzten Namen nicht laden: %s", name_err)
-                self._attr_name = sensor_name
-
-            _LOGGER.info(
-                "Sensor attributes loaded for %s: "
-                "translation_key='%s', unit='%s', device_class='%s'",
-                self._attr_unique_id,
-                self._attr_translation_key,
-                self._attr_native_unit_of_measurement,
-                device_class_str,
-            )
-
-            # Namen-Änderungen ggf. in den Zustand übernehmen
-            # Meta-Entity schreibt den State sehr früh ohnehin; doppelte Logbucheinträge vermeiden
-            if sensor_name != "__device_meta":
-                self.async_write_ha_state()
-
-        except Exception as e:
-            _LOGGER.error("Error loading sensor attributes: %s", e)
+            names = await self.config_service.get_sensor_names()
+            if isinstance(self._attr_translation_key, str):
+                self._attr_name = names.get(self._attr_translation_key) or self._attr_name
+        except Exception as err:
+            _LOGGER.debug("Konnte übersetzten Namen nicht laden: %s", err)
 
     async def _get_device_class(
         self, device_class_str: str
@@ -839,107 +768,3 @@ class SensorBridgeSensor(SensorEntity):
         _LOGGER.debug(
             "SensorBridge sensor removed from hass: %s", self._attr_unique_id
         )
-
-    async def test_translation(self) -> Dict[str, Any]:
-        """Test-Methode um die Translation-Funktionalität zu validieren."""
-        try:
-            sensor_name = self.entity_data.get("sensor_type", "")
-            device_name = self.entity_data.get("device_name", "")
-
-            # Translation-Info sammeln
-            test_result = {
-                "unique_id": self._attr_unique_id,
-                "translation_key": self._attr_translation_key,
-                "has_entity_name": self._attr_has_entity_name,
-                "current_name": self._attr_name,
-                "device_name": device_name,
-                "sensor_name": sensor_name,
-            }
-
-            _LOGGER.info(
-                "Translation Test für %s: %s",
-                self._attr_unique_id,
-                test_result,
-            )
-            return test_result
-
-        except Exception as e:
-            _LOGGER.error("Fehler beim Translation-Test: %s", e)
-
-            return {"error": str(e)}
-
-    async def force_name_update(self) -> None:
-        """Erzwingt ein Update des Entity-Namens."""
-        try:
-            # Entity-State aktualisieren
-            self.async_write_ha_state()
-            _LOGGER.info(
-                "Entity-Name Update erzwungen für %s", self._attr_unique_id
-            )
-        except Exception as e:
-            _LOGGER.error("Fehler beim erzwungenen Name-Update: %s", e)
-
-    async def _test_translation_on_add(self) -> None:
-        """Testet die Translation beim Hinzufügen zur Hass."""
-        try:
-            sensor_name = self._attr_translation_key
-
-            # Translation-API direkt testen
-
-            from homeassistant.helpers.translation import (
-                async_get_translations,
-            )
-
-            translations = await async_get_translations(
-                self.hass, self.hass.config.language, "entity", [DOMAIN]
-            )
-
-            entity_translations = translations.get("entity")
-            sensor_translations: dict[str, Any] = {}
-            if isinstance(entity_translations, dict):
-                nested_sensors = entity_translations.get("sensor")
-                if isinstance(nested_sensors, dict):
-                    sensor_translations = nested_sensors
-            else:
-                prefix = f"component.{DOMAIN}.entity.sensor."
-                sensor_translations = {
-                    key.removeprefix(prefix).removesuffix(".name"): {
-                        "name": value
-                    }
-                    for key, value in translations.items()
-                    if isinstance(key, str)
-                    and isinstance(value, str)
-                    and key.startswith(prefix)
-                    and key.endswith(".name")
-                }
-
-            _LOGGER.info(
-                "=== TRANSLATION TEST für %s ===", self._attr_unique_id
-            )
-            _LOGGER.info("Language: %s", self.hass.config.language)
-            _LOGGER.info("Domain: %s", DOMAIN)
-
-            if sensor_name in sensor_translations:
-                sensor_data = sensor_translations[sensor_name]
-                if isinstance(sensor_data, dict) and "name" in sensor_data:
-                    _LOGGER.info(
-                        "Translation gefunden für %s: %s",
-                        sensor_name,
-                        sensor_data["name"],
-                    )
-                else:
-                    _LOGGER.warning(
-                        "Invalid translation structure for %s: %s",
-                        sensor_name,
-                        sensor_data,
-                    )
-            else:
-                _LOGGER.warning(
-                    "KEINE Translation gefunden für Key: %s", sensor_name
-                )
-                _LOGGER.warning(
-                    "Verfügbare Keys: %s", list(sensor_translations.keys())
-                )
-
-        except Exception as e:
-            _LOGGER.error("Fehler beim Translation-Test: %s", e)
