@@ -344,8 +344,8 @@ async def create_device_entities(
 
         hass = coordinator.hass
         registry = er.async_get(hass)
-        registered_device = dr.async_get(hass).async_get_device(
-            identifiers={(DOMAIN, device_id)}
+        registered_device = dr.async_get(hass).async_get_device_by_identifier(
+            (DOMAIN, device_id), coordinator.entry.entry_id
         )
         registered_ids = set()
         if registered_device:
