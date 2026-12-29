@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EntityCategory
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.event import async_track_time_interval
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -291,7 +291,7 @@ async def test_catalog_adds_new_fields_and_keeps_recent_fields_after_an_outage(
 
 
 async def test_catalog_sensor_budget_survives_refresh_and_reload(
-    hass, sensor_entry, monkeypatch
+    hass, sensor_entry, monkeypatch, mocker
 ):
     monkeypatch.setattr(
         "custom_components.sensorbridge_partheland.config_service.MAX_CATALOG_SENSORS_PER_DEVICE", 2
@@ -315,6 +315,7 @@ async def test_catalog_sensor_budget_survives_refresh_and_reload(
 
     # Auch ein älterer Eintrag ohne vollständig gespeicherten Katalogstand
     # darf bei bereits belegter Registry keine weiteren Sensoren anlegen.
+    lookup = mocker.spy(dr.async_get(hass), "async_get_device_by_identifier")
     restarted_service = ConfigService(hass)
     assert [
         entity.unique_id
@@ -322,6 +323,7 @@ async def test_catalog_sensor_budget_survives_refresh_and_reload(
             sensor_entry.coordinator, "station", restarted_service
         )
     ] == ["station___device_meta"]
+    lookup.assert_called_once_with((DOMAIN, "station"), entry.entry_id)
     assert registry.async_get_entity_id("sensor", DOMAIN, "station_pressure") is None
     assert registry.async_get_entity_id("sensor", DOMAIN, "station_temperature") is not None
     assert registry.async_get_entity_id("sensor", DOMAIN, "station_humidity") is not None
