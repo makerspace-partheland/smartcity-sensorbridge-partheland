@@ -900,6 +900,8 @@ async def test_removing_a_selected_device_forgets_its_mqtt_state(hass, mocker):
     assert await async_remove_config_entry_device(hass, entry, device_entry)
 
     coordinator.async_forget_mqtt_state.assert_awaited_once_with("device-a")
+    device_registry.async_remove_device.assert_called_once_with(device_entry.id)
+    device_registry.async_update_device.assert_not_called()
 
 
 async def test_coordinator_preserves_unexpected_start_error():

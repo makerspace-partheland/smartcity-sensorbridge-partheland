@@ -781,18 +781,8 @@ async def async_remove_config_entry_device(
             if reg_entry.config_entry_id == entry.entry_id and reg_entry.device_id == device_entry.id:
                 entity_registry.async_remove(ent_id)
 
-        # 3) Verknüpfung des Geräts zur Config Entry lösen und Gerät entfernen
-        device_registry = dr.async_get(hass)
         try:
-            try:
-                device_registry.async_update_device(
-                    device_entry.id, remove_config_entry_id=entry.entry_id
-                )
-            except Exception as link_err:
-                _LOGGER.debug("Konnte ConfigEntry-Verknüpfung nicht lösen: %s", link_err)
-
-            # Gerät entfernen; falls noch andere Config-Entries verknüpft sind, ignoriert Core dies
-            device_registry.async_remove_device(device_entry.id)
+            dr.async_get(hass).async_remove_device(device_entry.id)
         except Exception as dev_err:
             _LOGGER.debug("Gerät konnte nicht direkt entfernt werden: %s", dev_err)
 
