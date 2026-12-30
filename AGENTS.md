@@ -6,4 +6,6 @@ Für Paho gilt die von den unterstützten Home-Assistant-Versionen verwendete Ve
 
 Vor der Veröffentlichung müssen die eigenen Tests einschließlich Neuinstallation, Update und visueller Abnahme erfolgreich sein. Ein Releaseauftrag endet mit der Veröffentlichung des geprüften Releases.
 
-Für ein Marketplace-Release im [Freigabeworkflow](.github/workflows/ci.yml) prüfen, dass der zu veröffentlichende Commit den Home-Assistant-Test mit der in `hacs.json` festgelegten Mindestversion und die Marketplace-Validierung bestanden hat.
+Für ein stabiles Marketplace-Release im [Freigabeworkflow](.github/workflows/ci.yml) prüfen, dass der zu veröffentlichende Commit den Home-Assistant-Test mit der in `hacs.json` festgelegten Mindestversion und die Marketplace-Validierung bestanden hat.
+
+Eine ausdrücklich beauftragte Marketplace-Vorabversion vom geprüften `dev`-Commit veröffentlichen. Die Version in `manifest.json` muss dem Tag ohne führendes `v` entsprechen. Den Tag auf den geprüften Commit setzen und das GitHub-Release als Vorabversion kennzeichnen. Anschließend Tag-Ziel, Kennzeichnung und die bisherige stabile Version als neuestes stabiles Release prüfen.
