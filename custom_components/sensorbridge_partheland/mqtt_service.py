@@ -1,7 +1,4 @@
-"""
-MQTT Service für SmartCity SensorBridge Partheland
-HA 2025 Compliant - Reine Connection-Verwaltung
-"""
+"""Asynchrone MQTT-Anbindung für SmartCity SensorBridge Partheland."""
 
 from __future__ import annotations
 
@@ -11,13 +8,13 @@ from collections.abc import Awaitable, Callable
 import json
 import logging
 import ssl
-import threading
+import struct
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import paho.mqtt.client as mqtt
-from paho.mqtt.enums import CallbackAPIVersion
+from paho.mqtt.enums import CallbackAPIVersion, MQTTErrorCode
 from paho.mqtt.properties import Properties
 from paho.mqtt.reasoncodes import ReasonCode
 from homeassistant.core import HomeAssistant
@@ -32,6 +29,9 @@ from .const import (
     MQTT_VERSION,
 )
 from .interfaces import ConfigServiceProtocol, MQTTServiceProtocol
+
+if TYPE_CHECKING:
+    from paho.mqtt.client import SocketLike
 
 _LOGGER = logging.getLogger(__name__)
 _MAX_RESUBSCRIPTIONS = 16
@@ -66,7 +66,7 @@ def _keep_pending_reading(pending: bytes, incoming: bytes) -> bool:
 
 
 class MQTTService(MQTTServiceProtocol):
-    """HA 2025 MQTT Service für reine Connection-Verwaltung."""
+    """Verwaltet MQTT-Verbindung, Abonnements und Messwerte."""
 
     def __init__(
         self,
@@ -83,6 +83,7 @@ class MQTTService(MQTTServiceProtocol):
         self._connection_generation = 0
         self._connection_confirmation: asyncio.Future[bool] | None = None
         self._abandoned_connect: asyncio.Task[bool] | None = None
+        self._cancelled_opening: asyncio.Future[MQTTErrorCode] | None = None
         self._deferred_disconnect: asyncio.Task[None] | None = None
         self._callbacks: Dict[
             str, Callable[[str, Any], Awaitable[None]]
@@ -90,11 +91,7 @@ class MQTTService(MQTTServiceProtocol):
         self._active_subscriptions: set[str] = set()
         self._topic_confirmed_at: Dict[str, float] = {}
         self._subscription_waiters: Dict[int, asyncio.Future[bool]] = {}
-        self._subscription_results: Dict[int, bool] = {}
-        self._subscription_expected_mids: set[int] = set()
-        self._subscription_unregistered_mids: set[int] = set()
         self._subscription_quarantined_mids: set[int] = set()
-        self._subscription_ack_lock = threading.Lock()
         self._subscription_ack_timeout = 10
         self._client_id = f"{CLIENT_ID_PREFIX}{uuid.uuid4().hex[:8]}"
         self._broker_url: Optional[str] = None
@@ -104,7 +101,6 @@ class MQTTService(MQTTServiceProtocol):
             asyncio.Queue()
         )
         self._event_processor_task: Optional[asyncio.Task[None]] = None
-        self._message_lock = threading.Lock()
         self._pending_messages: Dict[
             str, tuple[Callable[[str, Any], Awaitable[None]], bytes]
         ] = {}
@@ -118,9 +114,12 @@ class MQTTService(MQTTServiceProtocol):
         self._reconnect_max_delay: int = 120
         self._subscription_lock = asyncio.Lock()
         self._connection_lock = asyncio.Lock()
-        self._loop_started = False
+        self._socket_fd: int | None = None
+        self._mqtt_tick: asyncio.TimerHandle | None = None
+        self._buffered_read: asyncio.Handle | None = None
+        self._reconnect_timer: asyncio.TimerHandle | None = None
+        self._reconnect_delay = 0
         self._force_client_recreation = False
-        self._replacing_client = False
         self._stopping = False
 
     async def connect(self) -> bool:
@@ -128,24 +127,13 @@ class MQTTService(MQTTServiceProtocol):
         if self._abandoned_connect_pending():
             return False
         async with self._connection_lock:
-            if self._connect_stopped():
+            if self._connect_stopped() or self._cancelled_opening is not None:
                 return False
-            network_loop_running = self._network_loop_running()
-            if (
-                not self._force_client_recreation
-                and network_loop_running
-            ):
+            if not self._force_client_recreation and self._network_loop_running():
                 return True
-            if self._loop_started and not network_loop_running:
-                self._loop_started = False
-            if (
-                self._connected
-                or self._loop_started
-                or self._force_client_recreation
-            ):
-                self._connected = False
-                self._active_subscriptions.clear()
-
+            self._connected = False
+            self._active_subscriptions.clear()
+            self._fail_pending_subscriptions()
             return await self._connect_locked()
 
     async def async_verify_subscriptions(
@@ -163,9 +151,8 @@ class MQTTService(MQTTServiceProtocol):
             async with asyncio.timeout(DEFAULT_TIMEOUT), self._subscription_lock:
                 if self._abandoned_connect_pending():
                     raise MQTTConnectionError("Ein abgebrochener MQTT-Verbindungsversuch wird noch beendet")
-                with self._message_lock:
-                    if not set(topics).issubset(self._callbacks):
-                        raise MQTTSubscriptionError("Die erwarteten MQTT-Topics sind nicht vorgemerkt")
+                if not set(topics).issubset(self._callbacks):
+                    raise MQTTSubscriptionError("Die erwarteten MQTT-Topics sind nicht vorgemerkt")
                 confirmation: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
                 self._connection_confirmation = confirmation
                 try:
@@ -235,16 +222,8 @@ class MQTTService(MQTTServiceProtocol):
     def _connect_stopped(self) -> bool:
         return self._stopping or asyncio.current_task() is self._abandoned_connect
 
-    def _notify_connection_confirmation(self, client: mqtt.Client, accepted: bool) -> None:
-        if (confirmation := self._connection_confirmation) is not None:
-            self.hass.loop.call_soon_threadsafe(
-                self._complete_connection_confirmation, client, confirmation, accepted
-            )
-
-    def _complete_connection_confirmation(
-        self, client: mqtt.Client, confirmation: asyncio.Future[bool], accepted: bool
-    ) -> None:
-        if client is self.client and not confirmation.done():
+    def _notify_connection_confirmation(self, accepted: bool) -> None:
+        if (confirmation := self._connection_confirmation) is not None and not confirmation.done():
             confirmation.set_result(accepted)
 
     async def _connect_locked(self) -> bool:
@@ -283,25 +262,7 @@ class MQTTService(MQTTServiceProtocol):
 
             _LOGGER.debug("Verbinde zum MQTT-Broker: %s:%d", broker_host, broker_port)
 
-            # Bestehenden Client bereinigen
-            if self.client:
-                self._replacing_client = True
-                try:
-                    if self._loop_started:
-                        await self.hass.async_add_executor_job(
-                            self.client.loop_stop
-                        )
-                    await self.hass.async_add_executor_job(self.client.disconnect)
-                except Exception as e:
-                    _LOGGER.debug("Fehler beim Bereinigen des alten Clients: %s", e)
-                finally:
-                    self._loop_started = False
-                    self._connected = False
-                    self._active_subscriptions.clear()
-                    self._fail_pending_subscriptions()
-                    self._replacing_client = False
-            if self._connect_stopped():
-                return False
+            self._retire_client()
 
             # SSL-Context im Executor erstellen (vermeidet Blocking im Event Loop)
             if self._broker_url.startswith("wss://"):
@@ -310,93 +271,200 @@ class MQTTService(MQTTServiceProtocol):
                 return False
 
             # MQTT Client erstellen (Callback API Version 2)
-            self.client = mqtt.Client(
+            client = mqtt.Client(
                 callback_api_version=CallbackAPIVersion.VERSION2,
                 client_id=self._client_id,
                 protocol=mqtt.MQTTv311 if MQTT_VERSION == 4 else mqtt.MQTTv5,
-                transport="websockets"
+                transport="websockets",
+                # Paho darf den Socket aus einem Leseaufruf heraus nicht neu öffnen.
+                reconnect_on_failure=False,
             )
-            with self._subscription_ack_lock:
-                self._subscription_quarantined_mids.clear()
+            self.client = client
+            self._subscription_quarantined_mids.clear()
             self._force_client_recreation = False
-
-            # Callbacks setzen
-            self.client.on_connect = self._on_connect
-            self.client.on_disconnect = self._on_disconnect
-            self.client.on_message = self._on_message
-            self.client.on_subscribe = self._on_subscribe
-
-            # WebSocket-Verbindung konfigurieren
+            client.ws_set_options(path=self._ws_path)
             if self._broker_url.startswith("wss://") and self._ssl_context:
-                _LOGGER.debug("Konfiguriere WebSocket-Verbindung mit Pfad: %s", self._ws_path)
                 try:
-                    self.client.ws_set_options(path=self._ws_path)
-                    self.client.tls_set_context(self._ssl_context)
-                    _LOGGER.debug("WebSocket-Verbindung mit SSL-Context konfiguriert")
-                except Exception as tls_error:
-                    _LOGGER.error("TLS-Konfiguration fehlgeschlagen: %s", tls_error)
+                    client.tls_set_context(self._ssl_context)
+                except (ValueError, OSError) as err:
+                    _LOGGER.error("TLS-Konfiguration fehlgeschlagen: %s", err)
                     return False
+            client.max_inflight_messages_set(20)
 
-            # Verbindungsoptionen setzen
-            self.client.reconnect_delay_set(min_delay=self._reconnect_min_delay, max_delay=self._reconnect_max_delay)
-
-            # Keep-Alive und Timeout konfigurieren
-            self.client.keepalive = self._keepalive
-            self.client.max_inflight_messages_set(20)
-
-            # Für öffentliche Broker: Keine Authentifizierung
-            _LOGGER.debug("Konfiguriere Verbindung für öffentlichen MQTT-Broker")
-
-            # Verbindung herstellen
-            _LOGGER.debug("Starte MQTT-Verbindung zu %s:%d", broker_host, broker_port)
+            # Paho öffnet TCP, TLS und den WebSocket in einem blockierenden Aufruf.
+            # Erst danach übernimmt die Ereignisschleife die Socket-Zugriffe.
+            opening = self.hass.async_add_executor_job(
+                client.connect, broker_host, broker_port, self._keepalive
+            )
             try:
-                connect_result = await self.hass.async_add_executor_job(
-                    self.client.connect,
-                    broker_host,
-                    broker_port,
-                    self._keepalive,
-                )
-                if self._connect_stopped():
-                    if self._deferred_disconnect is None:
-                        await self.hass.async_add_executor_job(self.client.disconnect)
-                    return False
-                if connect_result != mqtt.MQTT_ERR_SUCCESS:
-                    _LOGGER.debug(
-                        "MQTT-Verbindungsaufbau fehlgeschlagen: %s",
-                        connect_result,
-                    )
-                    return False
-            except OSError as connect_error:
-                _LOGGER.debug("MQTT-Verbindungsaufbau fehlgeschlagen: %s", connect_error)
+                result = await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                self.client = None
+                self._cancelled_opening = opening
+                opening.add_done_callback(lambda done: self._finish_cancelled_open(client, done))
+                raise
+            except (OSError, mqtt.WebsocketConnectionError) as err:
+                _LOGGER.debug("MQTT-Verbindungsaufbau fehlgeschlagen: %s", err)
+                self._retire_client()
+                return False
+            if result != mqtt.MQTT_ERR_SUCCESS or self._connect_stopped():
+                self._retire_client()
                 return False
 
-            # Loop starten
-            await self.hass.async_add_executor_job(self.client.loop_start)
-            self._loop_started = True
-            if self._connect_stopped():
-                if self._deferred_disconnect is None:
-                    await self.hass.async_add_executor_job(self.client.loop_stop)
-                    await self.hass.async_add_executor_job(self.client.disconnect)
-                    self._loop_started = False
+            if (sock := client.socket()) is None or sock.fileno() < 0:
+                self._retire_client()
                 return False
-
-            # Event-Processor starten
+            client.on_connect = self._on_connect
+            client.on_disconnect = self._on_disconnect
+            client.on_message = self._on_message
+            client.on_subscribe = self._on_subscribe
+            client.on_socket_register_write = self._register_writer
+            client.on_socket_unregister_write = self._unregister_writer
+            self._socket_fd = sock.fileno()
+            self.hass.loop.add_reader(self._socket_fd, self._read_socket, client, sock)
+            if client.want_write():
+                self._register_writer(client, None, sock)
+            self._schedule_tick(client, sock)
+            self._cancel_reconnect()
             self._start_event_processor()
             self._start_message_processor()
-
-            _LOGGER.debug("MQTT-Verbindung erfolgreich hergestellt")
             return True
 
-        except Exception as e:
-            _LOGGER.error("Fehler beim MQTT-Verbinden: %s", e)
+        except Exception as err:
+            self._retire_client()
+            _LOGGER.error("Fehler beim MQTT-Verbinden: %s", err)
             return False
 
     def _network_loop_running(self) -> bool:
-        """Prüft, ob Pahos Netzwerk-Thread tatsächlich noch läuft."""
-        if not self._loop_started or self.client is None:
+        """Prüft, ob der MQTT-Socket bei der Ereignisschleife registriert ist."""
+        return self._socket_fd is not None
+
+    def _register_writer(self, client: mqtt.Client, userdata: Any, sock: SocketLike) -> None:
+        if client is self.client and (fd := self._socket_fd) is not None:
+            self.hass.loop.add_writer(fd, self._run_socket_operation, client, client.loop_write)
+
+    def _unregister_writer(self, client: mqtt.Client, userdata: Any, sock: SocketLike) -> None:
+        if client is self.client and (fd := self._socket_fd) is not None:
+            self.hass.loop.remove_writer(fd)
+
+    def _read_socket(self, client: mqtt.Client, sock: SocketLike) -> None:
+        if client is not self.client or self._socket_fd is None:
+            return
+        self._cancel_buffered_read()
+        pending = getattr(sock, "pending", None)
+        before = pending() if pending is not None else 0
+        # Warte bei ausbleibendem Fortschritt auf neue Socket-Bereitschaft.
+        # Bei gefülltem TLS-Puffer liest die nächste Runde ohne Wartezeit weiter.
+        for _ in range(16):
+            if not self._run_socket_operation(client, client.loop_read):
+                return
+            after = pending() if pending is not None else 0
+            if not after or (before and after >= before):
+                return
+            before = after
+        self._buffered_read = self.hass.loop.call_soon(self._read_socket, client, sock)
+
+    def _cancel_buffered_read(self) -> None:
+        if (handle := self._buffered_read) is not None:
+            self._buffered_read = None
+            handle.cancel()
+
+    def _schedule_tick(self, client: mqtt.Client, sock: SocketLike) -> None:
+        self._mqtt_tick = self.hass.loop.call_later(1, self._tick, client, sock)
+
+    def _tick(self, client: mqtt.Client, sock: SocketLike) -> None:
+        if client is not self.client or self._socket_fd is None:
+            return
+        self._mqtt_tick = None
+        if getattr(sock, "pending", lambda: 0)():
+            self._read_socket(client, sock)
+        if self._run_socket_operation(client, client.loop_misc):
+            self._schedule_tick(client, sock)
+
+    def _run_socket_operation(
+        self, client: mqtt.Client, operation: Callable[[], int]
+    ) -> bool:
+        if client is not self.client or self._socket_fd is None:
             return False
-        thread = getattr(self.client, "_thread", None)
-        return bool(thread is not None and thread.is_alive())
+        try:
+            result = operation()
+        except (OSError, mqtt.WebsocketConnectionError, KeyError, ValueError, struct.error) as err:
+            _LOGGER.debug("MQTT-Socket fehlgeschlagen: %s", err)
+            result = mqtt.MQTT_ERR_CONN_LOST
+        if result != mqtt.MQTT_ERR_SUCCESS and self._socket_fd is not None:
+            self._connection_lost(result)
+            self._retire_client()
+        return self._socket_fd is not None
+
+    def _detach_socket(self) -> None:
+        self._cancel_buffered_read()
+        if (fd := self._socket_fd) is not None:
+            self._socket_fd = None
+            self.hass.loop.remove_reader(fd)
+            self.hass.loop.remove_writer(fd)
+        if (timer := self._mqtt_tick) is not None:
+            self._mqtt_tick = None
+            timer.cancel()
+
+    def _take_client(self) -> mqtt.Client | None:
+        self._detach_socket()
+        client, self.client = self.client, None
+        return client
+
+    def _retire_client(self) -> None:
+        if (client := self._take_client()) is not None:
+            self._close_inactive_client(client)
+
+    @staticmethod
+    def _close_client(client: mqtt.Client) -> None:
+        try:
+            if client.disconnect() == mqtt.MQTT_ERR_SUCCESS and client.want_write():
+                client.loop_write()
+        finally:
+            if (sock := client.socket()) is not None:
+                sock.close()
+
+    def _close_inactive_client(self, client: mqtt.Client) -> None:
+        try:
+            self._close_client(client)
+        except (OSError, mqtt.WebsocketConnectionError) as err:
+            _LOGGER.debug("Inaktive MQTT-Verbindung konnte nicht regulär getrennt werden: %s", err)
+
+    def _finish_cancelled_open(
+        self, client: mqtt.Client, opening: asyncio.Future[MQTTErrorCode]
+    ) -> None:
+        try:
+            if not opening.cancelled():
+                opening.exception()
+                self._close_inactive_client(client)
+        finally:
+            self._cancelled_opening = None
+
+    def _schedule_reconnect(self) -> None:
+        if self._stopping or self._reconnect_timer is not None:
+            return
+        self._reconnect_delay = max(
+            self._reconnect_min_delay,
+            min(self._reconnect_delay * 2, self._reconnect_max_delay),
+        )
+        self._reconnect_timer = self.hass.loop.call_later(
+            self._reconnect_delay, self._start_reconnect
+        )
+
+    def _cancel_reconnect(self) -> None:
+        if (timer := self._reconnect_timer) is not None:
+            self._reconnect_timer = None
+            timer.cancel()
+
+    def _start_reconnect(self) -> None:
+        self._reconnect_timer = None
+        self.hass.async_create_background_task(
+            self._retry_connection(), f"{DOMAIN} MQTT reconnect {self.entry_id}", eager_start=False
+        )
+
+    async def _retry_connection(self) -> None:
+        if not await self.connect():
+            self._schedule_reconnect()
 
     def _create_ssl_context(self) -> ssl.SSLContext:
         """Erstellt SSL-Context im Executor (vermeidet Blocking im Event Loop)."""
@@ -434,8 +502,8 @@ class MQTTService(MQTTServiceProtocol):
     async def disconnect(self) -> None:
         """Trennt die MQTT-Verbindung."""
         self._stopping = True
-        if (confirmation := self._connection_confirmation) is not None and not confirmation.done():
-            confirmation.set_result(False)
+        self._cancel_reconnect()
+        self._notify_connection_confirmation(False)
         if self._abandoned_connect_pending():
             # Der Paho-Aufruf im Executor kann noch einen Socket öffnen. Der
             # Abbau übernimmt ihn unter der Sperre, sobald der Aufruf endet.
@@ -455,40 +523,15 @@ class MQTTService(MQTTServiceProtocol):
 
     async def _disconnect(self) -> None:
         async with self._connection_lock:
-            if self.client:
-                try:
-                    _LOGGER.debug("Trenne MQTT-Verbindung")
-
-                    # Event-Processor stoppen
-                    await self._stop_event_processor()
-
-                    # Loop stoppen
-                    if self._loop_started:
-                        await self.hass.async_add_executor_job(
-                            self.client.loop_stop
-                        )
-
-                    await self._stop_message_processor()
-
-                    # Verbindung trennen
-                    await self.hass.async_add_executor_job(self.client.disconnect)
-
-                    _LOGGER.debug("MQTT-Verbindung getrennt")
-
-                except Exception as e:
-                    _LOGGER.error("Fehler beim MQTT-Trennen: %s", e)
-                    raise
-                finally:
-                    self._connected = False
-                    self._loop_started = False
-                    self._active_subscriptions.clear()
-                    self._fail_pending_subscriptions()
-            else:
+            self._connected = False
+            self._active_subscriptions.clear()
+            self._fail_pending_subscriptions()
+            try:
+                if (client := self._take_client()) is not None:
+                    self._close_client(client)
+            finally:
+                await self._stop_event_processor()
                 await self._stop_message_processor()
-                self._connected = False
-                self._loop_started = False
-                self._active_subscriptions.clear()
-                self._fail_pending_subscriptions()
 
     async def subscribe(
         self,
@@ -496,8 +539,7 @@ class MQTTService(MQTTServiceProtocol):
         callback: Callable[[str, Any], Awaitable[None]],
     ) -> None:
         """Merkt ein Topic und abonniert es bei bestehender Verbindung."""
-        with self._message_lock:
-            self._callbacks[topic] = callback
+        self._callbacks[topic] = callback
         async with self._subscription_lock:
             if (
                 not self.client
@@ -513,16 +555,8 @@ class MQTTService(MQTTServiceProtocol):
             raise MQTTConnectionError("MQTT ist nicht verbunden")
 
         client, generation = self.client, self._connection_generation
-        submission = self.hass.async_add_executor_job(
-            self._subscribe_and_track_ack, client, topic, generation
-        )
         try:
-            result, mid, quarantined_mid = await asyncio.shield(submission)
-        except asyncio.CancelledError:
-            submission.add_done_callback(
-                lambda done: self._discard_cancelled_subscription(client, generation, done)
-            )
-            raise
+            result, mid = client.subscribe(topic, 0)
         except OSError as err:
             raise MQTTConnectionError("MQTT-Verbindung wurde während des Abonnements getrennt") from err
         if result == mqtt.MQTT_ERR_NO_CONN:
@@ -531,21 +565,14 @@ class MQTTService(MQTTServiceProtocol):
             raise MQTTSubscriptionError(
                 f"MQTT-Topic {topic} konnte nicht abonniert werden: {result}"
             )
-        if quarantined_mid:
+        if mid in self._subscription_quarantined_mids:
             self._force_client_recreation = True
             self._connected = False
             raise MQTTSubscriptionError(
                 "MQTT-Abonnement benötigt einen neuen Verbindungsaufbau"
             )
-        if client is not self.client or generation != self._connection_generation or not self._connected:
-            self._discard_subscription_ack(mid)
-            raise MQTTConnectionError("MQTT-Verbindung wurde während des Abonnements getrennt")
-
         acknowledged: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._subscription_waiters[mid] = acknowledged
-        with self._subscription_ack_lock:
-            self._subscription_unregistered_mids.discard(mid)
-        self._handle_subscription_result(mid)
 
         try:
             accepted = await asyncio.wait_for(
@@ -554,19 +581,17 @@ class MQTTService(MQTTServiceProtocol):
             )
         except asyncio.TimeoutError as err:
             if client is self.client and generation == self._connection_generation:
-                with self._subscription_ack_lock:
-                    self._subscription_quarantined_mids.add(mid)
+                self._subscription_quarantined_mids.add(mid)
             raise MQTTSubscriptionError(
                 f"MQTT-Topic {topic} wurde vom Broker nicht bestätigt"
             ) from err
         except asyncio.CancelledError:
             if client is self.client and generation == self._connection_generation:
-                with self._subscription_ack_lock:
-                    self._subscription_quarantined_mids.add(mid)
+                self._subscription_quarantined_mids.add(mid)
             raise
         finally:
-            self._subscription_waiters.pop(mid, None)
-            self._discard_subscription_ack(mid)
+            if self._subscription_waiters.get(mid) is acknowledged:
+                del self._subscription_waiters[mid]
 
         if client is not self.client or generation != self._connection_generation or not self._connected:
             raise MQTTConnectionError("MQTT-Verbindung wurde während des Abonnements getrennt")
@@ -577,52 +602,6 @@ class MQTTService(MQTTServiceProtocol):
         self._active_subscriptions.add(topic)
         self._topic_confirmed_at.setdefault(topic, time.monotonic())
         _LOGGER.debug("Topic erfolgreich abonniert: %s (MID: %d)", topic, mid)
-
-    def _subscribe_and_track_ack(
-        self,
-        client: mqtt.Client,
-        topic: str,
-        generation: int,
-    ) -> tuple[int, int | None, bool]:
-        """Sendet SUBSCRIBE und registriert die MID vor einem möglichen SUBACK."""
-        with self._subscription_ack_lock:
-            result, mid = client.subscribe(topic, 0)
-            quarantined_mid = (
-                result == mqtt.MQTT_ERR_SUCCESS
-                and mid in self._subscription_quarantined_mids
-            )
-            if (
-                result == mqtt.MQTT_ERR_SUCCESS and mid is not None and not quarantined_mid
-                and client is self.client and generation == self._connection_generation
-            ):
-                self._subscription_expected_mids.add(mid)
-                self._subscription_unregistered_mids.add(mid)
-            return result, mid, quarantined_mid
-
-    def _discard_cancelled_subscription(
-        self,
-        client: mqtt.Client,
-        generation: int,
-        submission: asyncio.Future[tuple[int, int | None, bool]],
-    ) -> None:
-        """Verwirft einen nach dem Abbruch fertig gewordenen SUBSCRIBE-Aufruf."""
-        if submission.cancelled() or submission.exception() is not None:
-            return
-        result, mid, _quarantined = submission.result()
-        if (
-            result == mqtt.MQTT_ERR_SUCCESS and mid is not None
-            and client is self.client and generation == self._connection_generation
-        ):
-            with self._subscription_ack_lock:
-                self._subscription_quarantined_mids.add(mid)
-            self._discard_subscription_ack(mid)
-
-    def _discard_subscription_ack(self, mid: int) -> None:
-        """Entfernt alle Zustände einer abgeschlossenen SUBACK-Zuordnung."""
-        with self._subscription_ack_lock:
-            self._subscription_expected_mids.discard(mid)
-            self._subscription_unregistered_mids.discard(mid)
-            self._subscription_results.pop(mid, None)
 
     async def restore_subscriptions(self) -> bool:
         """Stellt alle vorgemerkten Topic-Abonnements wieder her."""
@@ -637,9 +616,7 @@ class MQTTService(MQTTServiceProtocol):
                 return
 
             try:
-                result = await self.hass.async_add_executor_job(
-                    self.client.unsubscribe, topic
-                )
+                result = self.client.unsubscribe(topic)
 
                 if result[0] == mqtt.MQTT_ERR_SUCCESS:
                     self._remove_message_topic(topic)
@@ -705,16 +682,14 @@ class MQTTService(MQTTServiceProtocol):
             self._connection_generation += 1
             self._connected = True
             self._active_subscriptions.clear()
-            self._notify_connection_confirmation(client, True)
+            self._reconnect_delay = 0
+            self._notify_connection_confirmation(True)
             _LOGGER.debug("MQTT-Verbindung vom Broker bestätigt")
 
-            # Thread-sicher: Event in Queue einreihen über Event Loop
-            self.hass.loop.call_soon_threadsafe(
-                self._queue_event, "connect", None
-            )
+            self._queue_event("connect", None)
         else:
             self._connected = False
-            self._notify_connection_confirmation(client, False)
+            self._notify_connection_confirmation(False)
             # Neue API verwendet ReasonCode-Objekte statt Integer-Codes
             reason_code_value = self._reason_code_value(reason_code)
             error_messages = {
@@ -751,15 +726,16 @@ class MQTTService(MQTTServiceProtocol):
         """Callback für MQTT-Trennung (API Version 2)."""
         if client is not self.client:
             return
-        if self._replacing_client:
-            return
+        self._connection_lost(reason_code)
+
+    def _connection_lost(self, reason_code: Any) -> None:
+        was_running = self._network_loop_running()
+        self._detach_socket()
         self._connection_generation += 1
         self._connected = False
         self._active_subscriptions.clear()
-        self._notify_connection_confirmation(client, False)
-        self.hass.loop.call_soon_threadsafe(
-            self._fail_pending_subscriptions
-        )
+        self._notify_connection_confirmation(False)
+        self._fail_pending_subscriptions()
         # Freundlichere Fehlermeldung für gängige Gründe
         if reason_code == 0:
             _LOGGER.debug("MQTT-Verbindung ordnungsgemäß getrennt")
@@ -775,11 +751,10 @@ class MQTTService(MQTTServiceProtocol):
             msg = reason_map.get(reason_code_value, f"RC: {reason_code_value}")
             _LOGGER.debug("MQTT-Verbindung unterbrochen (%s)", msg)
 
-        # Thread-sicher: Event in Queue einreihen über Event Loop
         if not self._stopping:
-            self.hass.loop.call_soon_threadsafe(
-                self._queue_event, "disconnect", reason_code
-            )
+            self._queue_event("disconnect", reason_code)
+            if was_running:
+                self._schedule_reconnect()
 
     def _on_subscribe(
         self,
@@ -792,43 +767,18 @@ class MQTTService(MQTTServiceProtocol):
         """Verarbeitet die Bestätigung eines Topic-Abonnements."""
         if client is not self.client:
             return
-        values = [self._reason_code_value(code) for code in reason_codes]
-        accepted = len(values) == 1 and values[0] in (0, 1, 2)
-        with self._subscription_ack_lock:
-            if mid not in self._subscription_expected_mids:
-                return
-            self._subscription_results[mid] = accepted
-        self.hass.loop.call_soon_threadsafe(
-            self._handle_subscription_result,
-            mid,
-        )
-
-    def _handle_subscription_result(self, mid: int) -> None:
-        """Ordnet eine SUBACK-Bestätigung dem wartenden Abonnement zu."""
-        waiter = self._subscription_waiters.get(mid)
-        with self._subscription_ack_lock:
-            if mid in self._subscription_unregistered_mids:
-                return
-            if mid not in self._subscription_results:
-                return
-            accepted = self._subscription_results.pop(mid)
-            self._subscription_expected_mids.discard(mid)
-        if waiter is None or waiter.done():
+        if (waiter := self._subscription_waiters.get(mid)) is None or waiter.done():
             return
-        waiter.set_result(accepted)
+        values = [self._reason_code_value(code) for code in reason_codes]
+        waiter.set_result(len(values) == 1 and values[0] in (0, 1, 2))
 
     def _fail_pending_subscriptions(self) -> None:
         """Beendet wartende Abonnements nach einem Verbindungsabbruch."""
+        self._subscription_quarantined_mids.update(self._subscription_waiters)
         for waiter in self._subscription_waiters.values():
             if not waiter.done():
                 waiter.set_result(False)
-        with self._subscription_ack_lock:
-            self._subscription_quarantined_mids.update(
-                self._subscription_expected_mids
-            )
-            self._subscription_results.clear()
-            self._subscription_expected_mids.clear()
-            self._subscription_unregistered_mids.clear()
+        self._subscription_waiters.clear()
 
     def _on_message(self, client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
         """Callback für MQTT-Nachrichten."""
@@ -849,22 +799,21 @@ class MQTTService(MQTTServiceProtocol):
             return
 
         should_wake = False
-        with self._message_lock:
-            callback = self._callbacks.get(topic)
-            if callback is None:
-                _LOGGER.debug("Kein Callback für Topic %s registriert", topic)
-                return
+        callback = self._callbacks.get(topic)
+        if callback is None:
+            _LOGGER.debug("Kein Callback für Topic %s registriert", topic)
+            return
 
-            replacing = topic in self._pending_messages
-            if replacing and topic.startswith("sensoren/"):
-                _, pending = self._pending_messages[topic]
-                if _keep_pending_reading(pending, payload):
-                    return
-            self._pending_messages[topic] = (callback, payload)
-            if topic not in self._queued_message_topics:
-                self._queued_message_topics.add(topic)
-                self._message_topics.append(topic)
-                should_wake = True
+        replacing = topic in self._pending_messages
+        if replacing and topic.startswith("sensoren/"):
+            _, pending = self._pending_messages[topic]
+            if _keep_pending_reading(pending, payload):
+                return
+        self._pending_messages[topic] = (callback, payload)
+        if topic not in self._queued_message_topics:
+            self._queued_message_topics.add(topic)
+            self._message_topics.append(topic)
+            should_wake = True
 
         if replacing:
             _LOGGER.debug(
@@ -872,7 +821,7 @@ class MQTTService(MQTTServiceProtocol):
                 topic,
             )
         if should_wake:
-            self.hass.loop.call_soon_threadsafe(self._message_ready.set)
+            self._message_ready.set()
 
     async def _resubscribe_all(self) -> bool:
         """Abonniert alle zuvor registrierten Topics nach einem Reconnect erneut."""
@@ -925,16 +874,15 @@ class MQTTService(MQTTServiceProtocol):
 
     def _remove_message_topic(self, topic: str) -> None:
         """Entfernt Callback und wartende Nachricht eines Topics."""
-        with self._message_lock:
-            self._callbacks.pop(topic, None)
-            self._topic_confirmed_at.pop(topic, None)
-            self._pending_messages.pop(topic, None)
-            if topic in self._queued_message_topics:
-                self._queued_message_topics.discard(topic)
-                try:
-                    self._message_topics.remove(topic)
-                except ValueError:
-                    pass
+        self._callbacks.pop(topic, None)
+        self._topic_confirmed_at.pop(topic, None)
+        self._pending_messages.pop(topic, None)
+        if topic in self._queued_message_topics:
+            self._queued_message_topics.discard(topic)
+            try:
+                self._message_topics.remove(topic)
+            except ValueError:
+                pass
 
     def _start_message_processor(self) -> None:
         """Startet genau einen Worker für eingehende MQTT-Nachrichten."""
@@ -960,10 +908,9 @@ class MQTTService(MQTTServiceProtocol):
                 pass
         if self._message_processor_task is task:
             self._message_processor_task = None
-        with self._message_lock:
-            self._pending_messages.clear()
-            self._queued_message_topics.clear()
-            self._message_topics.clear()
+        self._pending_messages.clear()
+        self._queued_message_topics.clear()
+        self._message_topics.clear()
         self._message_ready.clear()
 
     async def _process_messages(self) -> None:
@@ -971,20 +918,19 @@ class MQTTService(MQTTServiceProtocol):
         while True:
             await self._message_ready.wait()
             while True:
-                with self._message_lock:
-                    if not self._message_topics:
-                        self._message_ready.clear()
-                        break
-                    topic = self._message_topics.popleft()
-                    self._queued_message_topics.discard(topic)
-                    message = self._pending_messages.pop(topic, None)
+                if not self._message_topics:
+                    self._message_ready.clear()
+                    break
+                topic = self._message_topics.popleft()
+                self._queued_message_topics.discard(topic)
+                message = self._pending_messages.pop(topic, None)
                 if message is None:
                     continue
                 callback, payload = message
                 await self._execute_callback_safe(callback, topic, payload)
 
     def _queue_event(self, event_type: str, event_data: Any) -> None:
-        """Thread-sicher: Event in Queue einreihen."""
+        """Merkt eine Änderung des Verbindungszustands vor."""
         try:
             self._event_queue.put_nowait((event_type, event_data))
         except asyncio.QueueFull:

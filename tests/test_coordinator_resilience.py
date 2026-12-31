@@ -923,7 +923,6 @@ async def test_late_suback_after_timeout_is_not_reused(hass):
     ]
     service.client = client
     service._connected = True
-    service._loop_started = True
     service._callbacks = {"topic/a": Mock()}
 
     assert await service.restore_subscriptions() is False
@@ -937,7 +936,7 @@ async def test_late_suback_after_timeout_is_not_reused(hass):
     service._on_subscribe(client, None, 1, [0])
     await asyncio.sleep(0)
     assert service.subscriptions_ready is False
-    assert service._subscription_results == {}
+    assert service._subscription_waiters == {}
 
 
 async def test_late_suback_after_disconnect_is_not_reused(hass):
@@ -949,7 +948,6 @@ async def test_late_suback_after_disconnect_is_not_reused(hass):
     ]
     service.client = client
     service._connected = True
-    service._loop_started = True
     service._callbacks = {"topic/a": Mock()}
 
     pending = asyncio.create_task(service.restore_subscriptions())
@@ -966,10 +964,10 @@ async def test_late_suback_after_disconnect_is_not_reused(hass):
     service._on_subscribe(client, None, 1, [0])
     await asyncio.sleep(0)
     assert service.subscriptions_ready is False
-    assert service._subscription_results == {}
+    assert service._subscription_waiters == {}
 
 
-async def test_coordinator_reconnects_when_paho_thread_died(hass):
+async def test_coordinator_reconnects_when_socket_is_not_registered(hass):
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     config_service = Mock(
@@ -977,10 +975,7 @@ async def test_coordinator_reconnects_when_paho_thread_died(hass):
     )
     service = MQTTService(hass, config_service, entry.entry_id)
     service.client = Mock()
-    service.client._thread = Mock()
-    service.client._thread.is_alive.return_value = False
     service._connected = True
-    service._loop_started = True
     coordinator = _coordinator(hass, entry, config_service, service)
     coordinator._mqtt_topics = {"topic/a"}
 
@@ -1063,7 +1058,7 @@ async def test_mqtt_event_processor_stops_cleanly(hass):
 def test_oversized_mqtt_message_is_rejected_before_scheduling(hass, mocker):
     service = MQTTService(hass, Mock(), "entry-a")
     service._callbacks["topic/a"] = AsyncMock()
-    schedule = mocker.patch.object(hass.loop, "call_soon_threadsafe")
+    schedule = mocker.spy(service._message_ready, "set")
     message = Mock(
         topic="topic/a",
         payload=b"x" * (MAX_MQTT_PAYLOAD_BYTES + 1),
@@ -1082,7 +1077,7 @@ def test_mqtt_backlog_is_bounded_by_subscribed_topics(hass, mocker):
         "topic/a": AsyncMock(),
         "topic/b": AsyncMock(),
     }
-    schedule = mocker.patch.object(hass.loop, "call_soon_threadsafe")
+    schedule = mocker.spy(service._message_ready, "set")
 
     for sequence in range(100):
         for topic in service._callbacks:
@@ -1169,21 +1164,18 @@ async def test_mqtt_uses_one_message_processor_task(hass, mocker):
     await service._stop_message_processor()
 
 
-async def test_dead_paho_loop_does_not_block_new_connect_attempt(hass):
+async def test_detached_socket_does_not_block_new_connect_attempt(hass):
     config_service = Mock(
         get_mqtt_config=AsyncMock(return_value={})
     )
     service = MQTTService(hass, config_service, "entry-a")
     service.client = Mock()
-    service.client._thread = Mock()
-    service.client._thread.is_alive.return_value = False
-    service._loop_started = True
     service._connected = True
 
     assert await service.connect() is False
 
     config_service.get_mqtt_config.assert_awaited_once_with()
-    assert service._loop_started is False
+    assert service._socket_fd is None
     assert service.is_connected is False
 
 
@@ -1225,7 +1217,7 @@ async def test_disconnect_during_connect_does_not_restart_runtime(hass):
 
     client.connect.assert_called_once_with("mqtt.example.test", 443, 37)
     client.loop_start.assert_not_called()
-    assert service._loop_started is False
+    assert service._socket_fd is None
     assert service.is_connected is False
     assert service._event_processor_task is None
 
@@ -1240,10 +1232,10 @@ async def test_partial_reconnect_notifies_active_topics(hass, reject):
         (mqtt.MQTT_ERR_SUCCESS, 1),
         (mqtt.MQTT_ERR_SUCCESS, 2),
     ]
-    service._loop_started = True
     service.client = client
     service._connected = True
     service._callbacks = {topic: AsyncMock() for topic in topics}
+    service._socket_fd = 0
     events = []
     @callback
     def record_event(event):
