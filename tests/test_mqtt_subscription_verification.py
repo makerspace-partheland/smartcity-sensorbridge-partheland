@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import struct
 import threading
 from unittest.mock import AsyncMock, Mock
 
@@ -19,17 +20,6 @@ from custom_components.sensorbridge_partheland.mqtt_service import (
 
 
 _TOPICS = ["sensoren/station", "senseBox:home/median/Brandis"]
-
-
-@pytest.fixture(autouse=True)
-def paho_wakeup_socketpair(mocker):
-    def wakeup_sockets():
-        sockets = socket.socketpair()
-        for sock in sockets:
-            sock.setblocking(False)
-        return sockets
-
-    mocker.patch("paho.mqtt.client._socketpair_compat", side_effect=wakeup_sockets)
 
 
 async def _read_packet(peer):
@@ -186,7 +176,7 @@ async def test_runtime_keeps_confirmed_topic_when_another_is_unavailable(
             client_socket.close()
 
 
-def test_topic_confirmation_survives_reconnect_but_not_unsubscribe(hass, mocker):
+async def test_topic_confirmation_survives_reconnect_but_not_unsubscribe(hass, mocker):
     service = MQTTService(hass, Mock(), "confirmation")
     topic = _TOPICS[0]
     client = Mock()
@@ -214,6 +204,7 @@ def test_topic_confirmation_survives_reconnect_but_not_unsubscribe(hass, mocker)
 
     service._remove_message_topic(topic)
     assert service.topic_confirmed_at(topic) is None
+    await service.disconnect()
 
 
 async def test_routine_transport_failures_are_debug_only(hass, caplog):
@@ -324,3 +315,183 @@ async def test_abandoned_connection_is_retired_without_waiting_in_disconnect(
             client_socket.close()
             retry_broker.close()
             retry_socket.close()
+
+
+@pytest.mark.parametrize("packet_error", [struct.error, KeyError, ValueError])
+async def test_socket_io_and_reconnect_stay_on_home_assistant_loop(hass, mocker, packet_error):
+    first_client, first_peer = socket.socketpair()
+    second_client, second_peer = socket.socketpair()
+    for peer in (first_peer, second_peer):
+        peer.setblocking(False)
+    buffered = Mock(wraps=first_client, pending=Mock(return_value=1))
+    first_failure = ConnectionRefusedError("Broker noch nicht erreichbar")
+    mocker.patch.object(Client, "_create_socket", side_effect=[buffered, first_failure, second_client])
+    original_read = Client.loop_read
+    fail_read = False
+
+    def read_socket(client):
+        assert asyncio.get_running_loop() is hass.loop
+        if fail_read and client.socket() is buffered:
+            raise packet_error("Testfehler beim Dekodieren eines Pakets")
+        return original_read(client)
+
+    mocker.patch.object(Client, "loop_read", new=read_socket)
+    thread_start = mocker.spy(Client, "loop_start")
+    mqtt_tick = asyncio.Event()
+    operation = Client.loop_misc
+
+    def keepalive(client):
+        assert asyncio.get_running_loop() is hass.loop
+        mqtt_tick.set()
+        return operation(client)
+
+    mocker.patch.object(Client, "loop_misc", new=keepalive)
+    config = Mock(get_mqtt_config=AsyncMock(
+        return_value={
+            "broker_url": "wss://mqtt.example.test/mqtt",
+            "reconnect_max_delay": 1,
+        }
+    ))
+    service = MQTTService(hass, config, "async-reconnect")
+    topic = _TOPICS[0]
+    received = asyncio.Queue()
+
+    async def on_message(topic, payload):
+        assert asyncio.get_running_loop() is hass.loop
+        received.put_nowait((topic, payload))
+
+    await service.subscribe(topic, on_message)
+    try:
+        assert await service.connect()
+        for peer, payload in ((first_peer, b"first"), (second_peer, b"second")):
+            packet_type, _ = await _read_packet(peer)
+            assert packet_type == 0x10
+            await hass.loop.sock_sendall(peer, b"\x20\x02\x00\x00")
+            mid = await _read_subscription(peer, topic)
+            await hass.loop.sock_sendall(peer, b"\x90\x03" + mid + b"\x00")
+            name = topic.encode()
+            publish = len(name).to_bytes(2, "big") + name + payload
+            await hass.loop.sock_sendall(peer, bytes((0x30, len(publish))) + publish)
+            assert await asyncio.wait_for(received.get(), 2) == (topic, payload)
+            assert service.is_topic_active(topic)
+            if peer is first_peer:
+                await asyncio.wait_for(mqtt_tick.wait(), 2)
+                assert buffered.pending.called
+                fail_read = True
+                first_peer.close()
+
+        thread_start.assert_not_called()
+        assert first_client.fileno() == -1
+        assert config.get_mqtt_config.await_count == 3
+    finally:
+        await service.disconnect()
+        for sock in (first_client, first_peer, second_client, second_peer):
+            sock.close()
+
+    assert service._socket_fd is None
+    assert service._mqtt_tick is None
+    assert service._reconnect_timer is None
+    assert not service.is_topic_active(topic)
+
+
+async def test_cancelled_direct_connect_closes_socket_after_handshake(hass, mocker):
+    sock, peer = socket.socketpair()
+    entered = asyncio.Event()
+    release = threading.Event()
+    closed = asyncio.Event()
+
+    def open_socket():
+        hass.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return sock
+
+    def close_socket():
+        sock.close()
+        hass.loop.call_soon_threadsafe(closed.set)
+
+    mocked_socket = Mock(wraps=sock)
+    mocked_socket.close.side_effect = close_socket
+
+    def open_tracked_socket(client):
+        open_socket()
+        return mocked_socket
+
+    mocker.patch.object(Client, "_create_socket", new=open_tracked_socket)
+    service = MQTTService(
+        hass,
+        Mock(get_mqtt_config=AsyncMock(
+            return_value={"broker_url": "wss://mqtt.example.test/mqtt"}
+        )),
+        "cancelled-connection",
+    )
+    starting = asyncio.create_task(service.connect())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        assert service._socket_fd is None
+        assert not await asyncio.wait_for(service.connect(), 1)
+        assert not release.is_set()
+        release.set()
+        await asyncio.wait_for(closed.wait(), 2)
+        assert not service.is_connected
+        assert service.client is None
+        assert service._cancelled_opening is None
+    finally:
+        release.set()
+        await service.disconnect()
+        sock.close()
+        peer.close()
+
+
+async def test_buffered_packets_do_not_delay_subscription_confirmation(hass, mocker):
+    sock, peer = socket.socketpair()
+    peer.setblocking(False)
+    buffer = bytearray()
+    has_signal = False
+
+    def recv(size):
+        nonlocal has_signal
+        if not buffer:
+            return sock.recv(size)
+        if has_signal:
+            assert sock.recv(1) == b"x"
+            has_signal = False
+        data = bytes(buffer[:size])
+        del buffer[:size]
+        return data
+
+    transport = Mock(wraps=sock, pending=lambda: 0 if has_signal else len(buffer))
+    transport.recv.side_effect = recv
+    mocker.patch.object(Client, "_create_socket", return_value=transport)
+    service = MQTTService(
+        hass,
+        Mock(get_mqtt_config=AsyncMock(
+            return_value={"broker_url": "wss://mqtt.example.test/mqtt"}
+        )),
+        "buffered-read",
+    )
+    topic = _TOPICS[0]
+    await service.subscribe(topic, AsyncMock())
+    try:
+        assert await service.connect()
+        packet_type, _ = await _read_packet(peer)
+        assert packet_type == 0x10
+        await hass.loop.sock_sendall(peer, b"\x20\x02\x00\x00")
+        mid = await _read_subscription(peer, topic)
+
+        # Der Socket wird nur einmal lesbar. Danach liegen alle restlichen
+        # MQTT-Pakete ausschließlich im simulierten TLS-Puffer.
+        buffer.extend(b"\x30\x04\x00\x01az" * 96)
+        buffer.extend(b"\x90\x03" + mid + b"\x00")
+        has_signal = True
+        await hass.loop.sock_sendall(peer, b"x")
+        async with asyncio.timeout(2):
+            while not service.is_topic_active(topic):
+                await asyncio.sleep(0.01)
+        assert not buffer
+    finally:
+        await service.disconnect()
+        peer.close()
+        sock.close()

@@ -1,4 +1,5 @@
 import asyncio
+import socket
 from collections import deque
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -267,14 +268,24 @@ def mqtt_broker(hass, mocker):
     requests = asyncio.Queue()
     connect_results = deque()
     clients = []
+    sockets = []
 
     def create_client(**settings):
+        sock, peer = socket.socketpair()
+        sockets.extend((sock, peer))
         client = mocker.Mock()
+        client.socket.return_value = sock
+        client.want_write.return_value = False
         client.connect.return_value = (
             connect_results.popleft() if connect_results else paho.MQTT_ERR_SUCCESS
         )
-        client._thread.is_alive.return_value = True
-        client.loop_start.side_effect = lambda: client.on_connect(client, None, {}, 0)
+        def receive_connack():
+            sock.recv(1)
+            client.on_connect(client, None, {}, 0)
+            return paho.MQTT_ERR_SUCCESS
+
+        client.loop_read.side_effect = receive_connack
+        peer.sendall(b"1")
 
         def subscribe(topic, *args, **kwargs):
             mid = client.subscribe.call_count
@@ -289,9 +300,11 @@ def mqtt_broker(hass, mocker):
         "custom_components.sensorbridge_partheland.mqtt_service.mqtt.Client",
         side_effect=create_client,
     )
-    return SimpleNamespace(
+    yield SimpleNamespace(
         requests=requests, connect_results=connect_results, clients=clients
     )
+    for sock in sockets:
+        sock.close()
 
 
 async def _select_sources_for_mqtt_probe(hass):

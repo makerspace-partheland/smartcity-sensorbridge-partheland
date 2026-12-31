@@ -1,4 +1,5 @@
 import asyncio
+import socket
 import threading
 from unittest.mock import AsyncMock, Mock
 
@@ -17,12 +18,30 @@ _TOPIC = "sensoren/parthe"
 
 
 @pytest.fixture
-async def connected_service(hass):
+def mqtt_client():
+    sockets = []
+
+    def make_client():
+        sock, peer = socket.socketpair()
+        sockets.extend((sock, peer))
+        client = Mock()
+        client.socket.return_value = sock
+        client.want_write.return_value = False
+        client.connect.return_value = mqtt.MQTT_ERR_SUCCESS
+        return client
+
+    yield make_client
+    for sock in sockets:
+        sock.close()
+
+
+@pytest.fixture
+async def connected_service(hass, mqtt_client):
     service = MQTTService(hass, Mock(), "mqtt-test")
-    client = Mock()
+    client = mqtt_client()
     service.client = client
     service._connected = True
-    service._loop_started = True
+    service._socket_fd = client.socket().fileno()
     try:
         yield service, client
     finally:
@@ -142,41 +161,24 @@ async def test_late_callbacks_from_previous_client_do_not_confirm_current_subscr
         await asyncio.gather(pending, return_exceptions=True)
 
 
-@pytest.mark.parametrize("send_failed", [False, True])
-async def test_cancelled_subscription_cannot_later_activate_the_topic(hass, connected_service, send_failed):
+async def test_cancelled_subscription_cannot_later_activate_the_topic(hass, connected_service):
     service, client = connected_service
-    entered = asyncio.Event()
-    release = threading.Event()
-
-    def subscribe(topic, qos):
-        hass.loop.call_soon_threadsafe(entered.set)
-        assert release.wait(5)
-        if send_failed:
-            raise OSError("Verbindung verloren")
-        return mqtt.MQTT_ERR_SUCCESS, 17
-
-    client.subscribe.side_effect = subscribe
+    client.subscribe.return_value = (mqtt.MQTT_ERR_SUCCESS, 17)
+    assert asyncio.get_running_loop() is hass.loop
     pending = asyncio.create_task(service.subscribe(_TOPIC, AsyncMock()))
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        pending.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await pending
-    finally:
-        release.set()
-        await hass.async_block_till_done(wait_background_tasks=True)
+    await asyncio.sleep(0)
+    assert 17 in service._subscription_waiters
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
 
     service._on_subscribe(client, None, 17, [0])
-    await asyncio.sleep(0)
     assert not service.is_topic_active(_TOPIC)
     assert service.topic_confirmed_at(_TOPIC) is None
-    if not send_failed:
-        client.subscribe.side_effect = None
-        client.subscribe.return_value = (mqtt.MQTT_ERR_SUCCESS, 17)
-        with pytest.raises(MQTTSubscriptionError, match="neuen Verbindungsaufbau"):
-            await service.subscribe(_TOPIC, AsyncMock())
-        service._on_connect(client, None, Mock(), 0)
-        assert not service.is_connected
+    with pytest.raises(MQTTSubscriptionError, match="neuen Verbindungsaufbau"):
+        await service.subscribe(_TOPIC, AsyncMock())
+    service._on_connect(client, None, Mock(), 0)
+    assert not service.is_connected
 
 
 async def test_full_event_queue_keeps_queued_transition_and_accepts_next_one(hass, caplog):
@@ -194,15 +196,16 @@ async def test_full_event_queue_keeps_queued_transition_and_accepts_next_one(has
 
 
 @pytest.mark.parametrize("old_disconnect_fails", [False, True])
-async def test_replacing_client_retires_old_session_before_connecting(hass, mocker, old_disconnect_fails):
+async def test_replacing_client_retires_old_session_before_connecting(hass, mocker, mqtt_client, old_disconnect_fails):
     config = Mock(get_mqtt_config=AsyncMock(return_value={
         "broker_url": "wss://mqtt.example.test:8443/new-path",
         "reconnect_min_delay": 0, "reconnect_max_delay": 0,
     }))
     service = MQTTService(hass, config, "mqtt-test")
-    old = Mock()
+    old = mqtt_client()
     service.client = old
-    service._loop_started = service._connected = True
+    service._socket_fd = old.socket().fileno()
+    service._connected = True
     service._force_client_recreation = True
     service._callbacks[_TOPIC] = AsyncMock()
     service._active_subscriptions.add(_TOPIC)
@@ -213,16 +216,15 @@ async def test_replacing_client_retires_old_session_before_connecting(hass, mock
             raise OSError("Alte Verbindung bereits beendet")
 
     old.disconnect.side_effect = retire
-    client = Mock()
-    client.connect.return_value = mqtt.MQTT_ERR_SUCCESS
+    client = mqtt_client()
     new_client = mocker.patch.object(mqtt_service.mqtt, "Client", return_value=client)
     try:
         assert await service.connect()
-        old.loop_stop.assert_called_once_with()
+        assert old.socket().fileno() == -1
         old.disconnect.assert_called_once_with()
         client.connect.assert_called_once_with("mqtt.example.test", 8443, 60)
         client.ws_set_options.assert_called_once_with(path="/new-path")
-        client.reconnect_delay_set.assert_called_once_with(min_delay=1, max_delay=1)
+        assert service._reconnect_min_delay == service._reconnect_max_delay == 1
         assert not service.is_topic_active(_TOPIC)
         assert not service.subscriptions_ready
         assert await service.connect()
@@ -253,12 +255,12 @@ async def test_refused_connection_does_not_start_workers(hass, mocker):
     mocker.patch.object(mqtt_service.mqtt, "Client", return_value=client)
     assert not await service.connect()
     client.connect.assert_called_once_with("mqtt.example.test", 443, 60)
-    client.reconnect_delay_set.assert_called_once_with(min_delay=1, max_delay=120)
+    assert (service._reconnect_min_delay, service._reconnect_max_delay) == (1, 120)
     client.loop_start.assert_not_called()
     assert not service.is_connected
 
 
-@pytest.mark.parametrize("phase", ["configuration", "retire", "tls", "loop-start"])
+@pytest.mark.parametrize("phase", ["configuration", "tls", "opening"])
 async def test_disconnect_during_connection_change_prevents_restart(hass, mocker, phase):
     entered = asyncio.Event()
     release = threading.Event()
@@ -278,13 +280,14 @@ async def test_disconnect_during_connection_change_prevents_restart(hass, mocker
     client = Mock()
     client.connect.return_value = mqtt.MQTT_ERR_SUCCESS
     new_client = mocker.patch.object(mqtt_service.mqtt, "Client", return_value=client)
-    if phase == "retire":
-        service.client = Mock()
-        service.client.disconnect = pause_worker
-    elif phase == "tls":
+    if phase == "tls":
         mocker.patch.object(service, "_create_ssl_context", new=pause_worker)
-    elif phase == "loop-start":
-        client.loop_start = pause_worker
+    elif phase == "opening":
+        def open_socket(*args):
+            pause_worker()
+            return mqtt.MQTT_ERR_SUCCESS
+
+        client.connect = open_socket
 
     starting = asyncio.create_task(service.connect())
     try:
@@ -296,8 +299,8 @@ async def test_disconnect_during_connection_change_prevents_restart(hass, mocker
         allow_config.set()
     assert not await asyncio.wait_for(starting, 2)
     await asyncio.wait_for(stopping, 2)
-    if phase == "loop-start":
-        client.loop_stop.assert_called_once_with()
+    if phase == "opening":
+        client.disconnect.assert_called_once_with()
     else:
         new_client.assert_not_called()
     assert not service.is_connected
@@ -305,36 +308,20 @@ async def test_disconnect_during_connection_change_prevents_restart(hass, mocker
     assert service._message_processor_task is None
 
 
-@pytest.mark.parametrize("phase", ["sending", "waiting-for-suback"])
-async def test_disconnect_invalidates_subscription_in_progress(hass, connected_service, phase):
+async def test_disconnect_invalidates_subscription_in_progress(hass, connected_service):
     service, client = connected_service
-    sending = asyncio.Event()
-    release = threading.Event()
-
-    def subscribe(topic, qos):
-        hass.loop.call_soon_threadsafe(sending.set)
-        assert release.wait(5)
-        return mqtt.MQTT_ERR_SUCCESS, 12
-
-    client.subscribe.side_effect = subscribe
+    client.subscribe.return_value = (mqtt.MQTT_ERR_SUCCESS, 12)
     pending = asyncio.create_task(service.subscribe(_TOPIC, AsyncMock()))
     try:
-        await asyncio.wait_for(sending.wait(), 2)
-        if phase == "waiting-for-suback":
-            release.set()
-            async with asyncio.timeout(2):
-                while 12 not in service._subscription_waiters:
-                    await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert 12 in service._subscription_waiters
         service._on_disconnect(client, None, Mock(), 128)
-        release.set()
         with pytest.raises(MQTTConnectionError, match="getrennt"):
             await asyncio.wait_for(pending, 2)
         service._on_subscribe(client, None, 12, [0])
-        await asyncio.sleep(0)
         assert not service.subscriptions_ready
         assert service.topic_confirmed_at(_TOPIC) is None
     finally:
-        release.set()
         pending.cancel()
         await asyncio.gather(pending, return_exceptions=True)
 
@@ -360,16 +347,15 @@ async def test_disconnect_releases_verification_waiting_for_connack(hass, mocker
         await asyncio.gather(verifying, return_exceptions=True)
 
 
-async def test_broker_rejection_of_client_id_uses_new_identifier_on_next_connection(hass, mocker):
+async def test_broker_rejection_of_client_id_uses_new_identifier_on_next_connection(hass, mocker, mqtt_client):
     config = Mock(get_mqtt_config=AsyncMock(return_value={"broker_url": "wss://mqtt.example.test/mqtt"}))
     service = MQTTService(hass, config, "mqtt-test")
-    first, second = Mock(), Mock()
-    first.connect.return_value = second.connect.return_value = mqtt.MQTT_ERR_SUCCESS
+    first, second = mqtt_client(), mqtt_client()
     make_client = mocker.patch.object(mqtt_service.mqtt, "Client", side_effect=[first, second])
     try:
         assert await service.connect()
         first.on_connect(first, None, Mock(), 2)
-        first._thread.is_alive.return_value = False
+        service._on_disconnect(first, None, Mock(), 2)
         assert not service.is_connected
         assert await service.connect()
         first_call, second_call = make_client.call_args_list
