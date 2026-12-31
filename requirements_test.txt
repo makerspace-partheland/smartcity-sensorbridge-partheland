@@ -16,8 +16,8 @@ flake8>=6.0.0
 mypy == 2.5.0
 
 # Home Assistant specific 
-homeassistant >= 2026.12.3
-pytest-homeassistant >= 2026.12.3
+homeassistant >= 2026.12.4
+pytest-homeassistant >= 2026.12.4
 
 # MQTT testing
 paho-mqtt==2.1.0; python_version>='3.13'
